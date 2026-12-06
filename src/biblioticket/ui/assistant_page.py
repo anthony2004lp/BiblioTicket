@@ -2,7 +2,6 @@
 
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from biblioticket.infrastructure.ai.ollama import AIUnavailable
 
+from .design import ChoiceBox, WrappingRow, make_badge, make_card, repolish
 from .tickets import button
 
 
@@ -45,62 +45,91 @@ class AssistantPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         self.worker = None
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(2)
         title = QLabel("Asistente IA")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header.addWidget(title)
         self.status = QLabel()
         self.status.setObjectName("Subtitle")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        header.addWidget(self.status)
+        top.addLayout(header, 1)
+        self.ai_badge = make_badge("IA: sin comprobar", "neutral")
+        top.addWidget(self.ai_badge, 0, Qt.AlignTop)
+        layout.addLayout(top)
 
+        prompt_card, prompt_box = make_card("SectionCard")
         context = QHBoxLayout()
+        context.setSpacing(10)
         context.addWidget(QLabel("Ticket de contexto"))
-        self.ticket = QComboBox()
-        context.addWidget(self.ticket, 1)
+        self.ticket = ChoiceBox()
+        context.addWidget(self.ticket, 2)
         context.addWidget(QLabel("Modelo"))
         self.model = QLineEdit(store.assistant.settings()["model"])
         self.model.setReadOnly(True)
-        context.addWidget(self.model)
-        layout.addLayout(context)
+        self.model.setMaximumWidth(220)
+        context.addWidget(self.model, 1)
+        prompt_box.addLayout(context)
 
         self.query = QPlainTextEdit()
         self.query.setPlaceholderText(
             "Escriba una pregunta general o consulte un ticket por tema o código."
         )
         self.query.setFixedHeight(110)
-        layout.addWidget(self.query)
+        prompt_box.addWidget(self.query)
 
-        actions = QHBoxLayout()
+        actions = WrappingRow()
+        actions.setSpacing(8)
         self.ask_button = QPushButton("Consultar IA")
         self.ask_button.setObjectName("Primary")
         self.ask_button.clicked.connect(self.ask)
         actions.addWidget(self.ask_button)
-        button(actions, "Sugerir clasificación", self.suggest)
+        suggest_btn = button(actions, "Sugerir clasificación", self.suggest)
+        suggest_btn.setObjectName("Secondary")
         button(actions, "Buscar históricos", self.history)
+        button(actions, "Indexar biblioteca (embeddings)", self.index)
+        button(actions, "Comprobar servicio", self.check)
         self.cancel_button = QPushButton("Cancelar")
+        self.cancel_button.setObjectName("Danger")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel)
         actions.addWidget(self.cancel_button)
-        button(actions, "Indexar biblioteca (embeddings)", self.index)
-        button(actions, "Comprobar servicio", self.check)
-        actions.addStretch()
-        layout.addLayout(actions)
+        prompt_box.addLayout(actions)
 
         self.progress = QLabel()
         self.progress.setObjectName("Subtitle")
-        layout.addWidget(self.progress)
+        prompt_box.addWidget(self.progress)
+        layout.addWidget(prompt_card)
+
+        answer_card, answer_box = make_card("SectionCard")
+        answer_title = QLabel("Respuesta del asistente")
+        answer_title.setObjectName("SectionTitle")
+        answer_box.addWidget(answer_title)
         self.answer = QTextBrowser()
         self.answer.setPlaceholderText(
             "La respuesta aparecerá aquí. La IA nunca modifica tickets ni ejecuta acciones."
         )
-        layout.addWidget(self.answer, 2)
-        layout.addWidget(QLabel("Fuentes utilizadas"))
+        answer_box.addWidget(self.answer, 1)
+        layout.addWidget(answer_card, 2)
+
+        sources_card, sources_box = make_card("SectionCard")
+        sources_title = QLabel("Fuentes utilizadas")
+        sources_title.setObjectName("SectionTitle")
+        sources_box.addWidget(sources_title)
         self.sources = QListWidget()
+        self.sources.setAlternatingRowColors(True)
         self.sources.itemDoubleClicked.connect(self.open_source)
-        layout.addWidget(self.sources, 1)
+        sources_box.addWidget(self.sources, 1)
+        layout.addWidget(sources_card, 1)
+
         self.status.setText("IA local bajo demanda. Puede comprobar el servicio.")
         self.refresh()
 
@@ -131,9 +160,12 @@ class AssistantPage(QWidget):
     def service_result(self, result):
         available, message = result
         self.available = available
-        self.window.status_ai.setText(
+        self.main_window.status_ai.setText(
             "IA: disponible" if available else "IA: no disponible"
         )
+        self.ai_badge.setText("IA: disponible" if available else "IA: no disponible")
+        self.ai_badge.setProperty("tone", "success" if available else "warning")
+        repolish(self.ai_badge)
         self.notify(message)
         self.status.setText(
             ("IA disponible. " if available else "IA no disponible. ")
@@ -147,7 +179,10 @@ class AssistantPage(QWidget):
         self.status.setText(
             "Configuración guardada. Compruebe Ollama para actualizar su estado."
         )
-        self.window.status_ai.setText("IA: sin comprobar")
+        self.ai_badge.setText("IA: sin comprobar")
+        self.ai_badge.setProperty("tone", "neutral")
+        repolish(self.ai_badge)
+        self.main_window.status_ai.setText("IA: sin comprobar")
         self.ask_button.setEnabled(True)
 
     def ask(self):
@@ -170,7 +205,7 @@ class AssistantPage(QWidget):
 
     def history(self):
         query = self.query.toPlainText().strip()
-        self.window.show_tickets({"text_value": query})
+        self.main_window.show_tickets({"text_value": query})
 
     def suggest(self):
         query = self.query.toPlainText().strip()
@@ -285,7 +320,7 @@ class AssistantPage(QWidget):
         if kind == "procedimiento":
             for row in self.store.knowledge.procedures(validated_only=True):
                 if row["id"] == key:
-                    self.window.library.preview(row["contenido"])
+                    self.main_window.library.preview(row["contenido"])
                     return
             self.notify("La fuente ya no está disponible.")
             return

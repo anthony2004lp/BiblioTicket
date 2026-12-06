@@ -4,7 +4,6 @@ from datetime import date, timedelta
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -17,19 +16,27 @@ from PySide6.QtWidgets import (
 
 from biblioticket.application.search import OPEN_STATES
 
+from .design import ChoiceBox, make_card
+
 
 class Card(QFrame):
     clicked = Signal()
 
-    def __init__(self, title, parent=None):
+    def __init__(self, title, tone="", parent=None):
         super().__init__(parent)
-        self.setObjectName("Card")
+        self.setObjectName("KpiCard")
+        self.setProperty("interactive", True)
+        if tone:
+            self.setProperty("tone", tone)
         self.setCursor(Qt.PointingHandCursor)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
         self.value = QLabel("—")
         self.value.setObjectName("Kpi")
         self.caption = QLabel(title)
         self.caption.setObjectName("KpiLabel")
+        self.caption.setWordWrap(True)
         layout.addWidget(self.value)
         layout.addWidget(self.caption)
 
@@ -49,46 +56,68 @@ class DashboardPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        top_bar = QHBoxLayout()
+        header_text = QVBoxLayout()
+        header_text.setSpacing(2)
         title = QLabel("Inicio")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header_text.addWidget(title)
         subtitle = QLabel(
             "Indicadores calculados desde SQLite. La tasa excluye cancelados y "
             "clasificación pendiente; «N/D» indica denominador cero."
         )
         subtitle.setObjectName("Subtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        header_text.addWidget(subtitle)
+        top_bar.addLayout(header_text, 1)
 
+        period_card, period_box = make_card("Card", margins=(12, 8, 12, 8), spacing=8)
         period = QHBoxLayout()
+        period.setSpacing(8)
         period.addWidget(QLabel("Periodo"))
-        self.period = QComboBox()
+        self.period = ChoiceBox()
         self.period.addItems(["Todo", "Este mes", "Últimos 30 días", "Año actual"])
         self.period.currentIndexChanged.connect(self.refresh)
         period.addWidget(self.period)
-        period.addStretch()
         button = QPushButton("Actualizar")
+        button.setObjectName("Secondary")
         button.clicked.connect(self.refresh)
         period.addWidget(button)
-        layout.addLayout(period)
+        period_box.addLayout(period)
+        top_bar.addWidget(period_card)
+        layout.addLayout(top_bar)
 
         grid = QGridLayout()
+        grid.setSpacing(10)
         self.cards = {}
+        tone_map = {
+            "total": "indigo",
+            "open": "accent",
+            "Pendiente": "orange",
+            "En proceso": "teal",
+            "En espera": "violet",
+            "Por corregir": "rose",
+            "Por consultar": "cyan",
+            "resolved": "success",
+            "review": "warning",
+            "rate": "success",
+            "days": "indigo",
+        }
         definitions = (
             ("total", "Total activo"),
             ("open", "Abiertos"),
             *((state, state) for state in OPEN_STATES),
             ("resolved", "Resueltos"),
-            ("urgent", "Urgente sin resolver"),
             ("review", "Por revisar / clasificar"),
-            ("cancelled", "Cancelados"),
             ("rate", "Tasa de resolución"),
             ("days", "Días medios de resolución"),
         )
         for index, (key, label) in enumerate(definitions):
-            card = Card(label)
+            card = Card(label, tone=tone_map.get(key, ""))
             self.cards[key] = card
             grid.addWidget(card, index // 4, index % 4)
         layout.addLayout(grid)
@@ -96,12 +125,7 @@ class DashboardPage(QWidget):
             "total": {},
             "open": {"states": OPEN_STATES},
             "resolved": {"states": ["Resuelto"]},
-            "cancelled": {"states": ["Cancelado"]},
             "review": {"pending_review": True},
-            "urgent": {
-                "states": (*OPEN_STATES, "Por confirmar"),
-                "priorities": ["Urgente"],
-            },
             "rate": {"states": (*OPEN_STATES, "Resuelto"), "pending_review": False},
             "days": {"states": ["Resuelto"], "valid_duration": True},
         }
@@ -110,27 +134,42 @@ class DashboardPage(QWidget):
             self.cards[key].clicked.connect(lambda f=criteria: self.open_filtered(f))
 
         columns = QHBoxLayout()
+        columns.setSpacing(12)
         layout.addLayout(columns, 1)
-        principals = QVBoxLayout()
-        principals.addWidget(QLabel("Distribución por categoría principal"))
+
+        principals_card, principals = make_card("SectionCard")
+        principals_title = QLabel("Distribución por categoría principal")
+        principals_title.setObjectName("SectionTitle")
+        principals_title.setWordWrap(True)
+        principals.addWidget(principals_title)
         self.principals = QListWidget()
+        self.principals.setAlternatingRowColors(True)
         self.principals.itemDoubleClicked.connect(
             lambda item: self.open_filtered(item.data(Qt.UserRole))
         )
-        principals.addWidget(self.principals)
-        columns.addLayout(principals, 1)
-        recent = QVBoxLayout()
-        recent.addWidget(QLabel("Actividad reciente"))
+        principals.addWidget(self.principals, 1)
+        columns.addWidget(principals_card, 1)
+
+        recent_card, recent = make_card("SectionCard")
+        recent_title = QLabel("Actividad reciente")
+        recent_title.setObjectName("SectionTitle")
+        recent.addWidget(recent_title)
         self.recent = QListWidget()
+        self.recent.setAlternatingRowColors(True)
         self.recent.itemDoubleClicked.connect(self.open_recent)
-        recent.addWidget(self.recent)
-        columns.addLayout(recent, 1)
-        reminders = QVBoxLayout()
-        reminders.addWidget(QLabel("Recordatorios vencidos"))
+        recent.addWidget(self.recent, 1)
+        columns.addWidget(recent_card, 1)
+
+        reminders_card, reminders = make_card("SectionCard")
+        reminders_title = QLabel("Recordatorios vencidos")
+        reminders_title.setObjectName("SectionTitle")
+        reminders_title.setWordWrap(True)
+        reminders.addWidget(reminders_title)
         self.reminders = QListWidget()
+        self.reminders.setAlternatingRowColors(True)
         self.reminders.itemDoubleClicked.connect(self.open_reminder)
-        reminders.addWidget(self.reminders)
-        columns.addLayout(reminders, 1)
+        reminders.addWidget(self.reminders, 1)
+        columns.addWidget(reminders_card, 1)
         self.refresh()
 
     def open_filtered(self, criteria):
@@ -156,9 +195,7 @@ class DashboardPage(QWidget):
             self.cards[state].set(stats["counts"][state])
         self.cards["open"].set(stats["open"])
         self.cards["resolved"].set(stats["resolved"])
-        self.cards["urgent"].set(stats["urgent"])
         self.cards["review"].set(stats["review"])
-        self.cards["cancelled"].set(stats["cancelled"])
         self.cards["rate"].set(
             "N/D"
             if stats["resolution_rate"] is None

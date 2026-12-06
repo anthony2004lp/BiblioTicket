@@ -3,7 +3,6 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -13,13 +12,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPlainTextEdit,
-    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 from sqlalchemy.exc import SQLAlchemyError
 
+from .design import ChoiceBox, fit_dialog, make_card
 from .tickets import ask, button, show_error
 from .work import perform
 
@@ -28,12 +27,17 @@ class ProcedureDialog(QDialog):
     def __init__(self, values=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Procedimiento")
-        self.resize(640, 520)
+        fit_dialog(self, 660, 540)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        card, card_box = make_card("SectionCard")
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setSpacing(10)
         self.title = QLineEdit((values or {}).get("titulo", ""))
         self.category = QLineEdit((values or {}).get("categoria", "") or "")
-        self.state = QComboBox()
+        self.state = ChoiceBox()
         self.state.addItems(["Borrador", "Validado"])
         self.state.setCurrentText((values or {}).get("estado_validacion", "Borrador"))
         self.content = QPlainTextEdit((values or {}).get("contenido", ""))
@@ -41,8 +45,16 @@ class ProcedureDialog(QDialog):
         form.addRow("Categoría", self.category)
         form.addRow("Validación", self.state)
         form.addRow("Contenido", self.content)
-        layout.addLayout(form)
+        card_box.addLayout(form)
+        layout.addWidget(card, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.Save)
+        if save_btn:
+            save_btn.setObjectName("Primary")
+            save_btn.setText("Guardar")
+        cancel_btn = buttons.button(QDialogButtonBox.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("Cancelar")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -60,17 +72,30 @@ class TemplateDialog(QDialog):
     def __init__(self, values=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Plantilla")
-        self.resize(600, 460)
+        fit_dialog(self, 620, 480)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        card, card_box = make_card("SectionCard")
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setSpacing(10)
         self.title = QLineEdit((values or {}).get("titulo", ""))
         self.category = QLineEdit((values or {}).get("categoria", "") or "")
         self.content = QPlainTextEdit((values or {}).get("contenido", ""))
         form.addRow("Título", self.title)
         form.addRow("Categoría", self.category)
         form.addRow("Contenido", self.content)
-        layout.addLayout(form)
+        card_box.addLayout(form)
+        layout.addWidget(card, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.Save)
+        if save_btn:
+            save_btn.setObjectName("Primary")
+            save_btn.setText("Guardar")
+        cancel_btn = buttons.button(QDialogButtonBox.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("Cancelar")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -88,33 +113,53 @@ class LibraryPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(2)
         title = QLabel("Biblioteca")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header.addWidget(title)
         subtitle = QLabel(
             "Solo las fuentes revisadas y validadas se usan como antecedente. "
             "Retirar, reabrir o editar invalida la fuente."
         )
         subtitle.setObjectName("Subtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        header.addWidget(subtitle)
+        top.addLayout(header, 1)
+
+        proc_btn = button(top, "+ Nuevo procedimiento", self.new_procedure)
+        proc_btn.setObjectName("Secondary")
+        tmpl_btn = button(top, "+ Nueva plantilla", self.new_template)
+        tmpl_btn.setObjectName("Secondary")
+        layout.addLayout(top)
+
+        filter_card, filter_box = make_card("FilterCard", margins=(14, 12, 14, 12), spacing=8)
         search = QHBoxLayout()
+        search.setSpacing(8)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Buscar en conocimiento validado…")
+        self.search.setClearButtonEnabled(True)
         self.search.returnPressed.connect(self.refresh)
-        search.addWidget(self.search)
-        search.addWidget(button(search, "Buscar", self.refresh))
-        search.addWidget(button(search, "Actualizar", self.refresh))
-        self.category = QComboBox()
+        search.addWidget(self.search, 2)
+        self.category = ChoiceBox()
         self.tag = QLineEdit()
         self.tag.setPlaceholderText("Etiqueta de ticket")
-        search.addWidget(self.category)
-        search.addWidget(self.tag)
+        self.tag.setClearButtonEnabled(True)
+        search.addWidget(self.category, 1)
+        search.addWidget(self.tag, 1)
+        search_btn = button(search, "Buscar", self.refresh)
+        search_btn.setObjectName("Primary")
+        button(search, "Actualizar", self.refresh)
         self.category.currentIndexChanged.connect(self.refresh)
         self.tag.returnPressed.connect(self.refresh)
-        layout.addLayout(search)
+        filter_box.addLayout(search)
+        layout.addWidget(filter_card)
 
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
@@ -122,24 +167,26 @@ class LibraryPage(QWidget):
         self.procedures = self.list_tab("Procedimientos", self.procedure_action)
         self.templates = self.list_tab("Plantillas", self.template_action)
         self.favorites = self.list_tab("Favoritos", self.favorite_action)
-        extras = QHBoxLayout()
-        button(extras, "Nuevo procedimiento", self.new_procedure)
-        button(extras, "Nueva plantilla", self.new_template)
-        layout.addLayout(extras)
         self.refresh()
 
     def list_tab(self, title, action):
         widget = QWidget()
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
         listing = QListWidget()
+        listing.setAlternatingRowColors(True)
         listing.itemDoubleClicked.connect(lambda _: self.open_current(widget))
-        layout.addWidget(listing)
+        layout.addWidget(listing, 1)
         bar = QHBoxLayout()
-        button(bar, "Abrir", lambda: self.open_current(widget))
-        button(bar, "Copiar", lambda: self.copy_current(widget))
-        button(bar, "Acción", lambda: action(widget))
+        bar.setSpacing(8)
+        open_btn = button(bar, "Abrir", lambda: self.open_current(widget))
+        open_btn.setObjectName("Secondary")
+        copy_btn = button(bar, "Copiar", lambda: self.copy_current(widget))
+        action_btn = button(bar, "Acción", lambda: action(widget))
+        bar.addStretch()
         layout.addLayout(bar)
-        for control in widget.findChildren(QPushButton):
+        for control in (open_btn, copy_btn, action_btn):
             control.setEnabled(False)
             listing.currentItemChanged.connect(
                 lambda item, _, b=control: b.setEnabled(
@@ -273,18 +320,24 @@ class LibraryPage(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Contenido")
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         view = QPlainTextEdit()
         view.setReadOnly(True)
         view.setPlainText(text or "")
-        layout.addWidget(view)
-        button(layout, "Cerrar", dialog.accept)
-        dialog.resize(680, 480)
+        layout.addWidget(view, 1)
+        bar = QHBoxLayout()
+        bar.addStretch()
+        close_btn = button(bar, "Cerrar", dialog.accept)
+        close_btn.setObjectName("Primary")
+        layout.addLayout(bar)
+        fit_dialog(dialog, 700, 500)
         dialog.exec()
 
     def copy_current(self, widget):
         _, _, text = self.current(widget)
         QApplication.clipboard().setText(text or "")
-        self.window.notify("Contenido copiado al portapapeles.")
+        self.main_window.notify("Contenido copiado al portapapeles.")
 
     def revoke(self, widget):
         kind, key, _ = self.current(widget)

@@ -63,10 +63,13 @@ class Search:
             where.append("date(t.fecha_resolucion) >= date(t.fecha_registro)")
         if trash_only:
             where.append("t.eliminado_en IS NOT NULL")
-            if restored_only:
-                where.append("t.estado <> 'Por confirmar'")
         elif not include_trash:
             where.append("t.eliminado_en IS NULL")
+        if restored_only:
+            where.append(
+                "EXISTS(SELECT 1 FROM historial_tickets h WHERE h.ticket_id=t.id "
+                "AND h.accion='Restauración')"
+            )
         if states:
             names = []
             for number, value in enumerate(states):

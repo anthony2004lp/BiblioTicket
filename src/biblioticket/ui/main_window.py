@@ -3,10 +3,10 @@
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -33,10 +33,18 @@ from biblioticket.infrastructure.backups import (
 
 from .assistant_page import AssistantPage
 from .dashboard import DashboardPage
+from .design import (
+    ChoiceBox,
+    ModernStyle,
+    SidebarDelegate,
+    fade_to_page,
+    make_card,
+    nav_icon,
+)
 from .imports import ImportDialog
 from .library import LibraryPage
 from .settings import RemindersPage, ReportsPage, SettingsPage
-from .theme import stylesheet
+from .theme import stylesheet, tokens
 from .tickets import show_error
 from .tickets_page import TicketPage
 
@@ -81,7 +89,9 @@ class BackupThread(QThread):
             if path:
                 self.result.emit(f"Respaldo verificado: {path}")
             else:
-                self.result.emit("El respaldo registrado ya cubre este periodo o los datos siguen iguales.")
+                self.result.emit(
+                    "El respaldo registrado ya cubre este periodo o los datos siguen iguales."
+                )
             try:
                 prune(
                     self.destination,
@@ -110,8 +120,10 @@ class ImportPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
         title = QLabel("Importar históricos")
         title.setObjectName("Title")
         layout.addWidget(title)
@@ -122,16 +134,35 @@ class ImportPage(QWidget):
         subtitle.setObjectName("Subtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
+
+        action_card, action_layout = make_card("SectionCard")
+        action_title = QLabel("Asistente de importación guiada")
+        action_title.setObjectName("SectionTitle")
+        action_layout.addWidget(action_title)
+        action_hint = QLabel(
+            "Inspeccione carpetas individuales o raíces completas, revise duplicados "
+            "y confirme cada lote con trazabilidad."
+        )
+        action_hint.setObjectName("Subtitle")
+        action_hint.setWordWrap(True)
+        action_layout.addWidget(action_hint)
         bar = QHBoxLayout()
         button = QPushButton("Abrir asistente de importación")
         button.setObjectName("Primary")
         button.clicked.connect(self.open)
         bar.addWidget(button)
         bar.addStretch()
-        layout.addLayout(bar)
-        layout.addWidget(QLabel("Lotes recientes"))
+        action_layout.addLayout(bar)
+        layout.addWidget(action_card)
+
+        batches_card, batches_layout = make_card("SectionCard")
+        batches_title = QLabel("Lotes recientes")
+        batches_title.setObjectName("SectionTitle")
+        batches_layout.addWidget(batches_title)
         self.batches = QListWidget()
-        layout.addWidget(self.batches, 1)
+        self.batches.setAlternatingRowColors(True)
+        batches_layout.addWidget(self.batches, 1)
+        layout.addWidget(batches_card, 1)
         self.refresh()
 
     def open(self):
@@ -155,8 +186,11 @@ class Window(QMainWindow):
         self.assistant_page = None
         self._reminders_shown = set()
         self.setWindowTitle("BiblioTicket")
-        self.resize(1180, 760)
-        self.setMinimumSize(1024, 680)
+        self.resize(1240, 780)
+        self.setMinimumSize(680, 420)
+        app = QApplication.instance()
+        if app is not None and not isinstance(app.style(), ModernStyle):
+            app.setStyle(ModernStyle(prefs.value("tema", "Claro")))
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -165,41 +199,95 @@ class Window(QMainWindow):
         root.setSpacing(0)
 
         sidebar_panel = QFrame()
-        sidebar_panel.setFixedWidth(210)
+        self.sidebar_panel = sidebar_panel
+        sidebar_panel.setObjectName("SidebarPanel")
+        sidebar_panel.setFixedWidth(224)
         sidebar_layout = QVBoxLayout(sidebar_panel)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.setContentsMargins(0, 0, 0, 12)
+        sidebar_layout.setSpacing(4)
+
+        brand_box = QWidget()
+        brand_layout = QVBoxLayout(brand_box)
+        brand_layout.setContentsMargins(18, 18, 18, 12)
+        brand_layout.setSpacing(2)
         brand = QLabel("BiblioTicket")
-        brand.setObjectName("Title")
-        brand.setContentsMargins(18, 18, 18, 4)
-        sidebar_layout.addWidget(brand)
+        brand.setObjectName("BrandTitle")
+        brand_sub = QLabel("Mesa de Ayuda local")
+        brand_sub.setObjectName("BrandSubtitle")
+        brand_layout.addWidget(brand)
+        brand_layout.addWidget(brand_sub)
+        sidebar_layout.addWidget(brand_box)
+
+        divider = QFrame()
+        divider.setObjectName("Divider")
+        sidebar_layout.addWidget(divider)
+
         self.sidebar = QListWidget()
         self.sidebar.setObjectName("Sidebar")
         self.sidebar.setAccessibleName("Navegación principal")
+        self.sidebar.setIconSize(QSize(18, 18))
+        self.sidebar.setSpacing(2)
+        self.sidebar_delegate = SidebarDelegate(parent=self.sidebar)
+        self.sidebar.setItemDelegate(self.sidebar_delegate)
         for name in PAGES:
             self.sidebar.addItem(QListWidgetItem(name))
         sidebar_layout.addWidget(self.sidebar, 1)
+
+        shortcut_hint = QLabel("Ctrl+N nuevo · Ctrl+F buscar")
+        shortcut_hint.setObjectName("Subtitle")
+        shortcut_hint.setContentsMargins(16, 4, 16, 2)
+        sidebar_layout.addWidget(shortcut_hint)
         root.addWidget(sidebar_panel)
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(18, 14, 18, 8)
-        header = QHBoxLayout()
-        self.theme_selector = QComboBox()
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        top_header = QFrame()
+        top_header.setObjectName("TopHeader")
+        header = QHBoxLayout(top_header)
+        header.setContentsMargins(20, 10, 20, 10)
+        header.setSpacing(10)
+        self.header_route = QLabel(PAGES[0])
+        self.header_route.setObjectName("SectionTitle")
+        header.addWidget(self.header_route)
+        self.route_selector = ChoiceBox()
+        self.route_selector.setAccessibleName("Ir a la sección")
+        self.route_selector.setSizeAdjustPolicy(ChoiceBox.AdjustToContents)
+        self.route_selector.addItems(PAGES)
+        self.route_selector.currentIndexChanged.connect(self.sidebar.setCurrentRow)
+        header.addWidget(self.route_selector)
+        header.addStretch()
+
+        self.global_search = QLineEdit()
+        self.global_search.setPlaceholderText("Buscar y abrir Tickets (Ctrl+F)")
+        self.global_search.setClearButtonEnabled(True)
+        self.global_search.setMinimumWidth(100)
+        self.global_search.setMaximumWidth(360)
+        self.global_search.returnPressed.connect(self.search_tickets)
+        header.addWidget(self.global_search, 1)
+
+        quick_new = QPushButton("+ Nuevo ticket")
+        quick_new.setObjectName("Primary")
+        quick_new.setToolTip("Crear un nuevo ticket (Ctrl+N)")
+        quick_new.clicked.connect(self.new_ticket)
+        header.addWidget(quick_new)
+
+        self.theme_selector = ChoiceBox()
         self.theme_selector.addItems(["Claro", "Oscuro"])
         self.theme_selector.setCurrentText(prefs.value("tema", "Claro"))
         self.theme_selector.currentTextChanged.connect(self.set_theme)
         header.addWidget(QLabel("Tema"))
         header.addWidget(self.theme_selector)
-        header.addStretch()
-        self.global_search = QLineEdit()
-        self.global_search.setPlaceholderText("Buscar y abrir Tickets (Ctrl+F)")
-        self.global_search.setMaximumWidth(380)
-        self.global_search.returnPressed.connect(self.search_tickets)
-        header.addWidget(self.global_search)
-        content_layout.addLayout(header)
+        content_layout.addWidget(top_header)
 
+        stack_wrap = QWidget()
+        stack_layout = QVBoxLayout(stack_wrap)
+        stack_layout.setContentsMargins(20, 16, 20, 12)
         self.stack = QStackedWidget()
-        content_layout.addWidget(self.stack, 1)
+        stack_layout.addWidget(self.stack, 1)
+        content_layout.addWidget(stack_wrap, 1)
         root.addWidget(content, 1)
 
         self.dashboard = DashboardPage(store, self)
@@ -223,14 +311,17 @@ class Window(QMainWindow):
         for page in self.pages:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
             scroll.setWidget(page)
             self.stack.addWidget(scroll)
-        self.sidebar.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.sidebar.currentRowChanged.connect(self._switch_page)
         self.sidebar.currentRowChanged.connect(self.page_changed)
         self.dashboard.open_tickets.connect(self.show_tickets)
         self.sidebar.setCurrentRow(0)
 
         self.status_path = QLabel(str(store.root / DB))
+        self.status_path.setMinimumWidth(0)
+        self.status_path.setToolTip(self.status_path.text())
         self.status_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.statusBar().addWidget(self.status_path, 1)
         self.status_ai = QLabel("IA: sin comprobar")
@@ -248,7 +339,10 @@ class Window(QMainWindow):
         )
         self.set_theme(self.theme_selector.currentText())
         self.startup_timers = []
-        for delay, action in ((900, self.start_automatic_backup), (400, self.show_overdue)):
+        for delay, action in (
+            (900, self.start_automatic_backup),
+            (400, self.show_overdue),
+        ):
             timer = QTimer(self)
             timer.setSingleShot(True)
             timer.timeout.connect(action)
@@ -261,6 +355,27 @@ class Window(QMainWindow):
         self.daily_timer.start()
         self.backup_day = None
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "route_selector"):
+            compact = event.size().width() < 1140
+            self.sidebar_panel.setVisible(not compact)
+            self.header_route.setVisible(not compact)
+            self.route_selector.setVisible(compact)
+
+    def _switch_page(self, index):
+        fade_to_page(self.stack, index)
+
+    def _refresh_sidebar_icons(self, theme_name):
+        t = tokens(theme_name)
+        current = self.sidebar.currentRow()
+        self.sidebar_delegate.set_accent(t["accent"])
+        for index, name in enumerate(PAGES):
+            item = self.sidebar.item(index)
+            if item:
+                color = t["badge_accent_fg"] if index == current else t["muted"]
+                item.setIcon(nav_icon(name, color))
+
     def check_daily(self):
         from datetime import date
 
@@ -268,6 +383,10 @@ class Window(QMainWindow):
             self.start_automatic_backup()
 
     def page_changed(self, index):
+        if 0 <= index < len(PAGES) and hasattr(self, "header_route"):
+            self.header_route.setText(PAGES[index])
+            self.route_selector.setCurrentIndex(index)
+            self._refresh_sidebar_icons(self.theme_selector.currentText())
         page = self.pages[index] if 0 <= index < len(self.pages) else None
         if page is None:
             return
@@ -281,7 +400,15 @@ class Window(QMainWindow):
             self.update_status()
 
     def set_theme(self, name):
+        app = QApplication.instance()
+        if app is not None:
+            current_style = app.style()
+            if isinstance(current_style, ModernStyle):
+                current_style.set_theme(name)
+            else:
+                app.setStyle(ModernStyle(name))
         self.setStyleSheet(stylesheet(name))
+        self._refresh_sidebar_icons(name)
         for selector in (
             self.theme_selector,
             getattr(getattr(self, "settings", None), "theme", None),
@@ -290,6 +417,15 @@ class Window(QMainWindow):
                 selector.blockSignals(True)
                 selector.setCurrentText(name)
                 selector.blockSignals(False)
+        for page_name in ("tickets", "reminders"):
+            page = getattr(self, page_name, None)
+            if (
+                page is not None
+                and hasattr(self, "stack")
+                and self.stack.currentWidget()
+                and self.stack.currentWidget().widget() is page
+            ):
+                page.refresh()
         self.prefs.setValue("tema", name)
         self.prefs.sync()
 

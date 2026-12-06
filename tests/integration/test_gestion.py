@@ -242,7 +242,7 @@ def test_backup_restore_and_prune(store, tmp_path):
         for name in source.namelist():
             data = source.read(name)
             if name == "manifest.json":
-                data = data.replace(b'"schema": "0005"', b'"schema": "9999"')
+                data = data.replace(b'"schema": "0006"', b'"schema": "9999"')
             target_zip.writestr(name, data)
     with pytest.raises(ValueError):
         restore(broken, tmp_path / "otro")
@@ -274,7 +274,7 @@ def test_upgrade_from_0004_preserves_and_indexes(tmp_path):
         with store.engine.connect() as c:
             assert (
                 c.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-                == "0005"
+                == "0006"
             )
             assert (
                 c.exec_driver_sql(

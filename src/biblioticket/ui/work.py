@@ -21,6 +21,8 @@ class FileWork(QThread):
 def perform(parent, function, *args, **kwargs):
     worker = FileWork(partial(function, *args, **kwargs))
     progress = QProgressDialog("Actualizando el almacén…", "", 0, 0, parent)
+    progress.setWindowTitle("BiblioTicket")
+    progress.setMinimumWidth(360)
     progress.setWindowModality(Qt.ApplicationModal)
     progress.setCancelButton(None)
     progress.setWindowFlag(Qt.WindowCloseButtonHint, False)

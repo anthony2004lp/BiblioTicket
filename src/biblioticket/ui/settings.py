@@ -4,10 +4,10 @@ import shutil
 from datetime import date
 
 from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
     QDateEdit,
     QFileDialog,
     QFormLayout,
@@ -29,6 +29,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from biblioticket.application.reports import export
 from biblioticket.domain.ticket import STATES
 
+from .design import ChoiceBox, WrappingRow, make_card, tone_colors
 from .tickets import ask, button, show_error
 from .work import perform
 
@@ -37,47 +38,72 @@ class RemindersPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(2)
         title = QLabel("Recordatorios")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header.addWidget(title)
         subtitle = QLabel(
             "Avisos locales mientras BiblioTicket está abierto. No se envían "
             "notificaciones con la aplicación cerrada."
         )
         subtitle.setObjectName("Subtitle")
-        layout.addWidget(subtitle)
+        subtitle.setWordWrap(True)
+        header.addWidget(subtitle)
+        top.addLayout(header, 1)
+        new_btn = button(top, "+ Nuevo recordatorio", lambda: self.action(self.new))
+        new_btn.setObjectName("Primary")
+        layout.addLayout(top)
+
+        bar_card, bar_box = make_card("FilterCard", margins=(14, 10, 14, 10), spacing=8)
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         self.done_filter = QCheckBox("Incluir atendidos")
         self.done_filter.toggled.connect(self.refresh)
         bar.addWidget(self.done_filter)
         bar.addStretch()
-        button(bar, "Nuevo recordatorio", lambda: self.action(self.new))
-        self.selection_actions = [
-            button(bar, label, lambda _, fn=fn: self.action(fn))
-            for label, fn in (
-                ("Marcar atendido", self.done),
-                ("Abrir ticket", self.open),
-                ("Eliminar", self.remove),
-            )
-        ]
+        self.selection_actions = []
+        for label, fn in (
+            ("Marcar atendido", self.done),
+            ("Abrir ticket", self.open),
+            ("Eliminar", self.remove),
+        ):
+            btn = button(bar, label, lambda _, fn=fn: self.action(fn))
+            if label == "Marcar atendido":
+                btn.setObjectName("Secondary")
+            elif label == "Eliminar":
+                btn.setObjectName("Danger")
+            self.selection_actions.append(btn)
         button(bar, "Actualizar", self.refresh)
-        layout.addLayout(bar)
+        bar_box.addLayout(bar)
+        layout.addWidget(bar_card)
+
+        table_card, table_box = make_card("SectionCard", margins=(12, 12, 12, 12), spacing=8)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
             ["Fecha objetivo", "Ticket", "Asunto", "Nota", "Estado"]
         )
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.itemSelectionChanged.connect(self.selection_changed)
         self.table.doubleClicked.connect(lambda _: self.action(self.open))
-        layout.addWidget(self.table, 1)
+        table_box.addWidget(self.table, 1)
+        layout.addWidget(table_card, 1)
         self.refresh()
 
     def refresh(self):
         rows = self.store.reminders.rows(include_done=self.done_filter.isChecked())
+        selector = getattr(self.main_window, "theme_selector", None)
+        theme_name = selector.currentText() if selector else "Claro"
         self.table.setRowCount(0)
         for row in rows:
             position = self.table.rowCount()
@@ -92,6 +118,12 @@ class RemindersPage(QWidget):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value or ""))
                 item.setData(Qt.UserRole, row["id"])
+                if column == 4:
+                    item.setTextAlignment(Qt.AlignCenter)
+                    tone = "success" if row["estado"] == "Atendido" else "warning"
+                    bg, fg = tone_colors(tone, theme_name)
+                    item.setBackground(QBrush(QColor(bg)))
+                    item.setForeground(QBrush(QColor(fg)))
                 self.table.setItem(position, column, item)
         self.table.resizeColumnsToContents()
         self.selection_changed()
@@ -172,18 +204,34 @@ class ReportsPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(2)
         title = QLabel("Reportes")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header.addWidget(title)
         subtitle = QLabel(
             "Excel con los filtros aplicados, hoja de criterios y texto escapado "
             "para que no se interprete como fórmula."
         )
         subtitle.setObjectName("Subtitle")
-        layout.addWidget(subtitle)
-        filters = QHBoxLayout()
+        subtitle.setWordWrap(True)
+        header.addWidget(subtitle)
+        top.addLayout(header, 1)
+        preview_btn = button(top, "Vista previa", self.preview)
+        preview_btn.setObjectName("Secondary")
+        export_btn = button(top, "Exportar Excel…", self.save)
+        export_btn.setObjectName("Primary")
+        layout.addLayout(top)
+
+        filter_card, filter_box = make_card("FilterCard", margins=(14, 12, 14, 12), spacing=8)
+        filters = WrappingRow()
+        filters.setSpacing(8)
         self.by_date = QCheckBox("Filtrar por fecha")
         self.date_from = QDateEdit(QDate.currentDate().addMonths(-1))
         self.date_to = QDateEdit(QDate.currentDate())
@@ -193,11 +241,11 @@ class ReportsPage(QWidget):
             edit.setEnabled(False)
         self.by_date.toggled.connect(self.date_from.setEnabled)
         self.by_date.toggled.connect(self.date_to.setEnabled)
-        self.state = QComboBox()
+        self.state = ChoiceBox()
         self.state.addItem("Todos los estados", None)
         for value in STATES:
             self.state.addItem(value, value)
-        self.principal = QComboBox()
+        self.principal = ChoiceBox()
         self.principal.addItem("Todas las principales", None)
         for row in store.search.categories("principales"):
             self.principal.addItem(row["nombre"], row["id"])
@@ -211,16 +259,19 @@ class ReportsPage(QWidget):
             self.principal,
         ):
             filters.addWidget(widget)
-        filters.addStretch()
-        layout.addLayout(filters)
+        filter_box.addLayout(filters)
+        layout.addWidget(filter_card)
+
+        summary_card, summary_box = make_card("SectionCard")
+        summary_title = QLabel("Resumen del reporte")
+        summary_title.setObjectName("SectionTitle")
+        summary_box.addWidget(summary_title)
         self.summary = QPlainTextEdit()
+        self.summary.setObjectName("MonoPreview")
         self.summary.setReadOnly(True)
-        layout.addWidget(self.summary, 1)
-        bar = QHBoxLayout()
-        button(bar, "Vista previa", self.preview)
-        button(bar, "Exportar Excel…", self.save)
-        bar.addStretch()
-        layout.addLayout(bar)
+        summary_box.addWidget(self.summary, 1)
+        layout.addWidget(summary_card, 1)
+
         for control in (self.state, self.principal):
             control.currentIndexChanged.connect(self.preview)
         self.by_date.toggled.connect(self.preview)
@@ -261,8 +312,8 @@ class ReportsPage(QWidget):
             f"Total activo: {stats['total']}",
             f"Abiertos: {stats['open']}",
             f"Resueltos: {stats['resolved']}",
-            f"Cancelados: {stats['cancelled']}",
-            f"Urgente sin resolver: {stats['urgent']}",
+            # f"Cancelados: {stats['cancelled']}",
+            # f"Urgente sin resolver: {stats['urgent']}",
             f"Por revisar: {stats['review']}",
             "Tasa de resolución: "
             + (
@@ -301,22 +352,32 @@ class ReportsPage(QWidget):
         except (ValueError, OSError, SQLAlchemyError) as exc:
             show_error(self, exc)
             return
-        self.window.notify(f"Reporte exportado: {result}")
+        self.main_window.notify(f"Reporte exportado: {result}")
 
 
 class SettingsPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
         title = QLabel("Configuración")
         title.setObjectName("Title")
         layout.addWidget(title)
+        subtitle = QLabel(
+            "Preferencias de apariencia, almacenamiento local, IA opcional, respaldos y diagnóstico."
+        )
+        subtitle.setObjectName("Subtitle")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
 
         appearance = QGroupBox("Apariencia")
         form = QFormLayout(appearance)
-        self.theme = QComboBox()
+        form.setSpacing(10)
+        self.theme = ChoiceBox()
         self.theme.addItems(["Claro", "Oscuro"])
         self.theme.setCurrentText(window.prefs.value("tema", "Claro"))
         self.theme.currentTextChanged.connect(window.set_theme)
@@ -325,25 +386,34 @@ class SettingsPage(QWidget):
 
         storage = QGroupBox("Almacén")
         form = QFormLayout(storage)
+        form.setSpacing(10)
         self.path = QLabel(str(store.root / "database/biblioticket.db"))
         self.path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.path.setWordWrap(True)
         form.addRow("Base de datos", self.path)
         row = QHBoxLayout()
+        row.setSpacing(8)
         button(row, "Abrir carpeta", self.open_folder)
-        button(row, "Cambiar ubicación…", self.relocate)
+        relocate_btn = button(row, "Cambiar ubicación…", self.relocate)
+        relocate_btn.setObjectName("Secondary")
         row.addStretch()
         form.addRow("", self.wrap(row))
         self.image_limit = QSpinBox()
         self.image_limit.setRange(1, 100)
         self.image_limit.setSuffix(" MB")
         self.image_limit.setValue(store.tickets.image_limit() // 1024**2)
-        button(row, "Guardar límite", self.save_image_limit)
-        form.addRow("Límite por imagen", self.image_limit)
+        limit_row = QHBoxLayout()
+        limit_row.setSpacing(8)
+        limit_row.addWidget(self.image_limit)
+        limit_btn = button(limit_row, "Guardar límite", self.save_image_limit)
+        limit_btn.setObjectName("Secondary")
+        limit_row.addStretch()
+        form.addRow("Límite por imagen", self.wrap(limit_row))
         layout.addWidget(storage)
 
         ai = QGroupBox("Inteligencia artificial local (Ollama)")
         form = QFormLayout(ai)
+        form.setSpacing(10)
         self.endpoint = QLineEdit(
             store.setting("ia_endpoint", "http://127.0.0.1:11434")
         )
@@ -362,7 +432,9 @@ class SettingsPage(QWidget):
         form.addRow("Contexto (tokens)", self.context)
         form.addRow("Tiempo máximo", self.timeout)
         row = QHBoxLayout()
-        button(row, "Guardar IA", self.save_ai)
+        row.setSpacing(8)
+        save_ai_btn = button(row, "Guardar IA", self.save_ai)
+        save_ai_btn.setObjectName("Primary")
         button(row, "Comprobar servicio", self.check_ai)
         row.addStretch()
         form.addRow("", self.wrap(row))
@@ -370,7 +442,9 @@ class SettingsPage(QWidget):
 
         backups = QGroupBox("Respaldos")
         form = QFormLayout(backups)
+        form.setSpacing(10)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.destination = QLineEdit(window.prefs.value("backup", ""))
         self.destination.setPlaceholderText("Carpeta fuera del almacén")
         row.addWidget(self.destination, 1)
@@ -385,6 +459,7 @@ class SettingsPage(QWidget):
         )
         form.addRow("", self.daily)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.keep_days = QSpinBox()
         self.keep_days.setRange(1, 60)
         self.keep_days.setValue(int(store.setting("respaldo_dias", "7")))
@@ -404,8 +479,11 @@ class SettingsPage(QWidget):
         row.addStretch()
         form.addRow("Retención", self.wrap(row))
         row = QHBoxLayout()
-        button(row, "Crear respaldo ahora", self.backup_now)
-        button(row, "Restaurar desde ZIP…", self.restore)
+        row.setSpacing(8)
+        backup_btn = button(row, "Crear respaldo ahora", self.backup_now)
+        backup_btn.setObjectName("Primary")
+        restore_btn = button(row, "Restaurar desde ZIP…", self.restore)
+        restore_btn.setObjectName("Secondary")
         button(row, "Abrir destino", self.open_destination)
         row.addStretch()
         form.addRow("", self.wrap(row))
@@ -413,12 +491,15 @@ class SettingsPage(QWidget):
 
         diagnostics = QGroupBox("Diagnóstico")
         self.diagnostics = QPlainTextEdit()
+        self.diagnostics.setObjectName("MonoPreview")
         self.diagnostics.setReadOnly(True)
-        self.diagnostics.setFixedHeight(120)
+        self.diagnostics.setFixedHeight(140)
         button_row = QHBoxLayout()
-        button(button_row, "Actualizar diagnóstico", self.refresh_diagnostics)
+        diag_btn = button(button_row, "Actualizar diagnóstico", self.refresh_diagnostics)
+        diag_btn.setObjectName("Secondary")
         button_row.addStretch()
         box = QVBoxLayout(diagnostics)
+        box.setSpacing(8)
         box.addWidget(self.diagnostics)
         box.addLayout(button_row)
         layout.addWidget(diagnostics)
@@ -427,6 +508,8 @@ class SettingsPage(QWidget):
 
     def wrap(self, layout):
         widget = QWidget()
+        widget.setObjectName("FormRow")
+        layout.setContentsMargins(0, 0, 0, 0)
         widget.setLayout(layout)
         return widget
 
@@ -448,11 +531,11 @@ class SettingsPage(QWidget):
             self, "Carpeta vacía para el almacén"
         )
         if (
-            self.window.worker
-            and self.window.worker.isRunning()
+            self.main_window.worker
+            and self.main_window.worker.isRunning()
             or (
-                self.window.assistant_page.worker
-                and self.window.assistant_page.worker.isRunning()
+                self.main_window.assistant_page.worker
+                and self.main_window.assistant_page.worker.isRunning()
             )
         ):
             show_error(
@@ -483,19 +566,19 @@ class SettingsPage(QWidget):
 
         try:
             target = perform(self, copy)
-            self.window.prefs.setValue("almacen", str(target))
-            self.window.prefs.sync()
-            if self.window.prefs.status() != self.window.prefs.Status.NoError:
+            self.main_window.prefs.setValue("almacen", str(target))
+            self.main_window.prefs.sync()
+            if self.main_window.prefs.status() != self.main_window.prefs.Status.NoError:
                 raise OSError("Preferencias inaccesibles")
         except (OSError, ValueError) as exc:
             show_error(self, exc)
             return
-        self.window.close()
+        self.main_window.close()
 
     def save_image_limit(self):
         try:
             self.store.tickets.set_image_limit(self.image_limit.value())
-            self.window.notify("Límite de imagen actualizado.")
+            self.main_window.notify("Límite de imagen actualizado.")
         except (ValueError, SQLAlchemyError) as exc:
             show_error(self, exc)
 
@@ -513,9 +596,9 @@ class SettingsPage(QWidget):
         self.store.set_setting("ia_semantica", int(bool(self.embed.text().strip())))
         self.store.set_setting("ia_contexto", self.context.value())
         self.store.set_setting("ia_timeout", self.timeout.value())
-        self.window.notify("Configuración de IA guardada.")
-        if self.window.assistant_page:
-            self.window.assistant_page.refresh()
+        self.main_window.notify("Configuración de IA guardada.")
+        if self.main_window.assistant_page:
+            self.main_window.assistant_page.refresh()
 
     def check_ai(self):
         available, message = perform(self, self.store.assistant.status)
@@ -531,16 +614,16 @@ class SettingsPage(QWidget):
         )
         if path:
             self.destination.setText(path)
-            self.window.prefs.setValue("backup", path)
-            self.window.prefs.sync()
+            self.main_window.prefs.setValue("backup", path)
+            self.main_window.prefs.sync()
 
     def backup_now(self):
         path = self.destination.text().strip()
         if not path:
             show_error(self, ValueError("Seleccione una carpeta de respaldo."))
             return
-        self.window.prefs.setValue("backup", path)
-        self.window.start_backup(path)
+        self.main_window.prefs.setValue("backup", path)
+        self.main_window.start_backup(path)
         self.refresh_diagnostics()
 
     def restore(self):
@@ -575,7 +658,7 @@ class SettingsPage(QWidget):
             "Para usarlo, cierre BiblioTicket y vuelva a iniciar con "
             "«python -m biblioticket --seleccionar» eligiendo esa carpeta.",
         )
-        self.window.notify("Respaldo restaurado y verificado en una carpeta nueva.")
+        self.main_window.notify("Respaldo restaurado y verificado en una carpeta nueva.")
 
     def open_destination(self):
         from PySide6.QtCore import QUrl

@@ -82,7 +82,7 @@ def export(store, path, filters=None, *, today=None):
         summary.append([state, stats["counts"].get(state, 0)])
     summary.append(["Total activo", stats["total"]])
     summary.append(["Por clasificar / revisar", stats["review"]])
-    summary.append(["Urgente sin resolver", stats["urgent"]])
+    # summary.append(["Urgente sin resolver", stats["urgent"]])
     summary.append(
         [
             "Tasa de resolución",

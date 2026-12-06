@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import zipfile
 from unittest.mock import patch
@@ -178,10 +179,61 @@ def test_upgrade_from_0002(tmp_path):
             )
             assert (
                 c.exec_driver_sql("select version_num from alembic_version").scalar()
-                == "0005"
+                == "0006"
             )
             assert c.exec_driver_sql("pragma foreign_key_check").all() == []
             assert c.exec_driver_sql("pragma integrity_check").scalar() == "ok"
+    finally:
+        store.close()
+
+
+def test_upgrade_from_0005_preserves_pending_evidence(tmp_path):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import URL, create_engine
+
+    content = b"Evidencia pendiente"
+    filename = "a" * 32 + ".png"
+    root = tmp_path / "fase5"
+    (root / DB).parent.mkdir(parents=True)
+    engine = create_engine(URL.create("sqlite", database=str(root / DB)))
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    with engine.begin() as c:
+        cfg.attributes["connection"] = c
+        command.upgrade(cfg, "0005")
+        c.exec_driver_sql(
+            """INSERT INTO tickets(id,codigo,nombre,solicitud,estado,prioridad,
+                creado_en,actualizado_en,historico,revision_pendiente)
+            VALUES (9,'#900','Demo','Texto','Pendiente','Media',
+                '2026-01-01','2026-01-01',1,1)"""
+        )
+        c.exec_driver_sql(
+            """INSERT INTO evidencias(id,ticket_id,nombre_original,nombre_visible,
+                archivo,mime,bytes,sha256,creado_en)
+            VALUES (1,9,'foto.png','foto.png',?,'image/png',? ,?,'2026-01-01')""",
+            (filename, len(content), hashlib.sha256(content).hexdigest()),
+        )
+        c.exec_driver_sql(
+            "INSERT INTO operaciones_archivos(ticket_id,evidencia_id,contenido) "
+            "VALUES (9,1,?)",
+            (content,),
+        )
+    engine.dispose()
+    store = Store(root)
+    try:
+        assert not store.tickets.pending()
+        assert store.tickets.evidence_path("#900", filename).read_bytes() == content
+        with store.engine.connect() as c:
+            assert (
+                c.exec_driver_sql("select version_num from alembic_version").scalar()
+                == "0006"
+            )
+            assert (
+                c.exec_driver_sql("select count(*) from evidencias_pendientes").scalar()
+                == 0
+            )
     finally:
         store.close()
 

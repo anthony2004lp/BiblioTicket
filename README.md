@@ -49,7 +49,7 @@ El primer inicio muestra una bienvenida y pide una carpeta local vacía o un alm
 ## Uso rápido
 
 1. **Inicio**: revise KPIs, actividad reciente y recordatorios vencidos.
-2. **Tickets**: cree, filtre, ordene, abra el detalle, adjunte evidencias o envíe a papelera.
+2. **Tickets**: cree, filtre, ordene, abra el detalle, adjunte evidencias (DOCX, XLSX, PNG, JPG o WEBP) o envíe a papelera.
 3. **Importar**: escanee carpetas históricas, revise la previsualización y confirme el lote.
 4. **Biblioteca**: valide resoluciones reutilizables, cree procedimientos y plantillas.
 5. **Asistente IA**: formule una consulta; se usan solo fuentes validadas y se muestran sus códigos.
@@ -88,7 +88,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
-La entrega 0.2.0 conserva las 39 pruebas heredadas y añade tres regresiones focalizadas. Consulte `docs/PLAN_PRUEBAS.md` para el detalle.
+La suite actual reúne 46 pruebas, incluidas las regresiones de evidencias, filtros responsivos y migración 0006. Consulte `docs/PLAN_PRUEBAS.md` para el detalle.
 
 ## Empaquetado
 

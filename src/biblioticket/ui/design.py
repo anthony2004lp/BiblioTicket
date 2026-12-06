@@ -1,0 +1,454 @@
+"""Componentes visuales reutilizables, iconografía vectorial y transiciones."""
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QGraphicsOpacityEffect,
+    QLabel,
+    QLayout,
+    QListView,
+    QProxyStyle,
+    QStyle,
+    QStyledItemDelegate,
+    QVBoxLayout,
+)
+
+from .theme import tokens
+
+
+def fit_dialog(dialog, width, height):
+    """Limita el tamaño inicial al área útil del monitor y a la ventana de origen."""
+    available = dialog.screen().availableGeometry().size() - QSize(32, 64)
+    parent = dialog.parentWidget()
+    if parent and parent.window().isVisible():
+        available = available.boundedTo(parent.window().size())
+    dialog.resize(QSize(width, height).boundedTo(available))
+
+
+class ChoiceBox(QComboBox):
+    """Muestra opciones completas aunque el campo del formulario sea estrecho."""
+
+    POPUP_WIDTH = 520
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+        view = QListView()
+        view.setUniformItemSizes(True)
+        view.setTextElideMode(Qt.ElideRight)
+        self.setView(view)
+
+    def popup_limit(self):
+        """Ancho máximo del desplegable, sin cubrir toda la pantalla."""
+        available = self.screen().availableGeometry().width() - 8
+        return min(available, max(self.width(), self.POPUP_WIDTH))
+
+    def showPopup(self):
+        view = self.view()
+        content = view.sizeHintForColumn(self.modelColumn())
+        margin = 2 * view.frameWidth() + view.verticalScrollBar().sizeHint().width() + 12
+        limit = self.popup_limit()
+        view.setMinimumWidth(min(max(self.width(), content + margin), limit))
+        view.setMaximumWidth(limit)
+        super().showPopup()
+
+    def fit_completer(self):
+        """Aplica el mismo límite al desplegable del autocompletado."""
+        completer = self.completer()
+        if completer is None:
+            return
+        popup = completer.popup()
+        if popup is None:
+            return
+        limit = self.popup_limit()
+        popup.setMinimumWidth(min(self.width(), limit))
+        popup.setMaximumWidth(limit)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_completer()
+
+
+class FilterChoiceBox(ChoiceBox):
+    """Desplegable editable para buscar; el texto escrito no es un valor."""
+
+    def __init__(self, placeholder="", parent=None):
+        super().__init__(parent)
+        self._committed = -1
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.NoInsert)
+        self.setMaxVisibleItems(12)
+        if self.lineEdit():
+            self.lineEdit().setPlaceholderText(placeholder)
+            self.lineEdit().editingFinished.connect(self.clear_search)
+            self.lineEdit().returnPressed.connect(self.clear_search)
+        completer = self.completer()
+        if completer is not None:
+            completer.setCaseSensitivity(Qt.CaseInsensitive)
+            completer.setFilterMode(Qt.MatchContains)
+            view = QListView()
+            view.setUniformItemSizes(True)
+            view.setTextElideMode(Qt.ElideRight)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            completer.setPopup(view)
+            self.fit_completer()
+        self.currentIndexChanged.connect(self._remember)
+
+    def _remember(self, index):
+        if index >= 0 and self.currentText() == self.itemText(index):
+            self._committed = index
+
+    def clear_search(self):
+        """Descarta texto libre y recupera la selección o el marcador."""
+        index = self.currentIndex()
+        if index >= 0 and self.currentText() == self.itemText(index):
+            return
+        if 0 <= self._committed < self.count():
+            self.setCurrentIndex(self._committed)
+            self.setEditText(self.itemText(self._committed))
+        else:
+            self._committed = -1
+            self.setCurrentIndex(-1)
+            self.setEditText("")
+
+    def select(self, data):
+        """Fija la selección por dato o vuelve al marcador vacío."""
+        index = self.findData(data) if data else -1
+        self._committed = index
+        self.setCurrentIndex(index)
+        self.setEditText(self.itemText(index) if index >= 0 else "")
+
+    def selected_data(self):
+        index = self.currentIndex()
+        if index < 0 or self.currentText() != self.itemText(index):
+            return None
+        return self.itemData(index)
+
+
+class WrappingRow(QLayout):
+    """Distribuye controles en tantas filas como requiera el ancho disponible."""
+
+    def __init__(self):
+        super().__init__()
+        self.items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(8)
+
+    def addItem(self, item):
+        self.items.append(item)
+
+    def count(self):
+        return len(self.items)
+
+    def itemAt(self, index):
+        return self.items[index] if 0 <= index < len(self.items) else None
+
+    def takeAt(self, index):
+        return self.items.pop(index) if 0 <= index < len(self.items) else None
+
+    def minimumSize(self):
+        size = QSize(0, 0)
+        for item in self.items:
+            size = size.expandedTo(item.minimumSize())
+        return size
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, True)
+
+    def _arrange(self, rect, place):
+        x, y, height = rect.x(), rect.y(), 0
+        gap = self.spacing()
+        for item in self.items:
+            size = item.sizeHint()
+            if height and x + size.width() > rect.right() + 1:
+                x = rect.x()
+                y += height + gap
+                height = 0
+            if place:
+                item.setGeometry(QRect(x, y, size.width(), size.height()))
+            x += size.width() + gap
+            height = max(height, size.height())
+        return y + height - rect.y()
+
+
+def repolish(widget):
+    """Reaplica el estilo Qt tras cambiar propiedades dinámicas."""
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+def status_tone(state):
+    """Mapea un estado de ticket a un tono semántico visual."""
+    if state == "Resuelto":
+        return "success"
+    if state in ("Por corregir", "Por consultar", "Por confirmar"):
+        return "warning"
+    if state == "Cancelado":
+        return "danger"
+    if state in ("Pendiente", "En proceso", "En espera"):
+        return "accent"
+    return "neutral"
+
+
+def priority_tone(priority):
+    """Mapea una prioridad de ticket a un tono semántico visual."""
+    if priority == "Urgente":
+        return "danger"
+    if priority == "Alta":
+        return "warning"
+    if priority == "Media":
+        return "accent"
+    return "neutral"
+
+
+def tone_colors(tone, theme_name="Claro"):
+    """Devuelve (fondo, texto) para un tono semántico según el tema."""
+    t = tokens(theme_name)
+    mapping = {
+        "accent": (t["accent_soft"], t["badge_accent_fg"]),
+        "success": (t["success_soft"], t["badge_success_fg"]),
+        "warning": (t["warning_soft"], t["badge_warning_fg"]),
+        "danger": (t["danger_soft"], t["badge_danger_fg"]),
+        "indigo": (t["indigo_soft"], t["badge_indigo_fg"]),
+        "teal": (t["teal_soft"], t["badge_teal_fg"]),
+        "violet": (t["violet_soft"], t["badge_violet_fg"]),
+        "orange": (t["orange_soft"], t["badge_orange_fg"]),
+        "rose": (t["rose_soft"], t["badge_rose_fg"]),
+        "cyan": (t["cyan_soft"], t["badge_cyan_fg"]),
+    }
+    return mapping.get(tone, (t["surface_alt"], t["muted"]))
+
+
+def make_badge(text, tone="neutral"):
+    """Crea una etiqueta tipo insignia con texto legible y tono semántico."""
+    badge = QLabel(text)
+    badge.setObjectName("Badge")
+    badge.setProperty("tone", tone)
+    badge.setAlignment(Qt.AlignCenter)
+    return badge
+
+
+def make_card(object_name="Card", margins=(14, 14, 14, 14), spacing=10):
+    """Crea una tarjeta contenedora estándar con márgenes uniformes."""
+    card = QFrame()
+    card.setObjectName(object_name)
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return card, layout
+
+
+def nav_icon(route, color, size=18):
+    """Dibuja un icono vectorial nítido (2x DPI) para navegación o acciones."""
+    ratio = 2
+    canvas = QPixmap(size * ratio, size * ratio)
+    canvas.setDevicePixelRatio(ratio)
+    canvas.fill(Qt.transparent)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.setPen(pen)
+
+    s = float(size)
+    if route == "Inicio":
+        painter.drawRoundedRect(QRectF(2.5, 2.5, 5.5, 5.5), 1.4, 1.4)
+        painter.drawRoundedRect(QRectF(10.0, 2.5, 5.5, 5.5), 1.4, 1.4)
+        painter.drawRoundedRect(QRectF(2.5, 10.0, 5.5, 5.5), 1.4, 1.4)
+        painter.drawRoundedRect(QRectF(10.0, 10.0, 5.5, 5.5), 1.4, 1.4)
+    elif route == "Tickets":
+        painter.drawRoundedRect(QRectF(2.5, 3.0, 13.0, 12.0), 2.0, 2.0)
+        painter.drawLine(QPointF(5.5, 7.0), QPointF(12.5, 7.0))
+        painter.drawLine(QPointF(5.5, 10.5), QPointF(10.5, 10.5))
+    elif route == "Importar":
+        painter.drawLine(QPointF(9.0, 2.5), QPointF(9.0, 11.0))
+        painter.drawLine(QPointF(5.8, 8.2), QPointF(9.0, 11.4))
+        painter.drawLine(QPointF(12.2, 8.2), QPointF(9.0, 11.4))
+        painter.drawLine(QPointF(3.0, 12.5), QPointF(3.0, 15.0))
+        painter.drawLine(QPointF(3.0, 15.0), QPointF(15.0, 15.0))
+        painter.drawLine(QPointF(15.0, 15.0), QPointF(15.0, 12.5))
+    elif route == "Biblioteca":
+        painter.drawRoundedRect(QRectF(3.0, 2.5, 12.0, 13.0), 1.8, 1.8)
+        painter.drawLine(QPointF(6.5, 2.5), QPointF(6.5, 15.5))
+        painter.drawLine(QPointF(9.0, 6.5), QPointF(12.5, 6.5))
+        painter.drawLine(QPointF(9.0, 9.5), QPointF(12.5, 9.5))
+    elif route == "Asistente IA":
+        star = QPolygonF(
+            [
+                QPointF(9.0, 2.2),
+                QPointF(10.7, 7.0),
+                QPointF(15.5, 8.7),
+                QPointF(10.7, 10.4),
+                QPointF(9.0, 15.2),
+                QPointF(7.3, 10.4),
+                QPointF(2.5, 8.7),
+                QPointF(7.3, 7.0),
+            ]
+        )
+        painter.drawPolygon(star)
+    elif route == "Recordatorios":
+        painter.drawRoundedRect(QRectF(4.0, 4.0, 10.0, 9.0), 4.0, 4.0)
+        painter.drawLine(QPointF(2.8, 13.0), QPointF(15.2, 13.0))
+        painter.drawLine(QPointF(7.5, 15.2), QPointF(10.5, 15.2))
+    elif route == "Reportes":
+        painter.drawLine(QPointF(3.0, 15.0), QPointF(15.0, 15.0))
+        painter.drawRoundedRect(QRectF(4.0, 9.5, 2.4, 5.5), 0.8, 0.8)
+        painter.drawRoundedRect(QRectF(7.8, 6.0, 2.4, 9.0), 0.8, 0.8)
+        painter.drawRoundedRect(QRectF(11.6, 3.2, 2.4, 11.8), 0.8, 0.8)
+    elif route == "Configuración":
+        painter.drawEllipse(QPointF(s / 2, s / 2), 2.5, 2.5)
+        painter.drawEllipse(QPointF(s / 2, s / 2), 5.6, 5.6)
+    else:
+        painter.drawEllipse(QPointF(s / 2, s / 2), 5.0, 5.0)
+    painter.end()
+    return QIcon(canvas)
+
+
+class SidebarDelegate(QStyledItemDelegate):
+    """Dibuja un indicador lateral en la ruta activa sin alterar el texto del ítem."""
+
+    def __init__(self, accent_color="#2563EB", parent=None):
+        super().__init__(parent)
+        self.accent_color = accent_color
+
+    def set_accent(self, color):
+        self.accent_color = color
+
+    def sizeHint(self, option, index):
+        base = super().sizeHint(option, index)
+        return QSize(base.width(), max(38, base.height()))
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if option.state & QStyle.State_Selected:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(self.accent_color))
+            rect = option.rect
+            bar = QRectF(rect.left() + 2, rect.top() + 8, 3.5, rect.height() - 16)
+            painter.drawRoundedRect(bar, 1.75, 1.75)
+            painter.restore()
+
+
+def fade_to_page(stack, index):
+    """Cambia de vista en QStackedWidget con una transición ligera de opacidad."""
+    if index < 0 or index >= stack.count():
+        return
+    if stack.currentIndex() == index:
+        return
+    old_anim = getattr(stack, "_fade_anim", None)
+    if old_anim is not None:
+        old_anim.stop()
+        stack.currentWidget().setGraphicsEffect(None)
+        old_anim.deleteLater()
+        stack._fade_anim = None
+    stack.setCurrentIndex(index)
+    widget = stack.currentWidget()
+    if not widget or not stack.isVisible():
+        return
+    effect = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(effect)
+    animation = QPropertyAnimation(effect, b"opacity", stack)
+    animation.setDuration(140)
+    animation.setStartValue(0.86)
+    animation.setEndValue(1.0)
+    animation.setEasingCurve(QEasingCurve.OutCubic)
+
+    def cleanup():
+        if widget.graphicsEffect() is effect:
+            widget.setGraphicsEffect(None)
+        stack._fade_anim = None
+        animation.deleteLater()
+
+    animation.finished.connect(cleanup)
+    stack._fade_anim = animation
+    animation.start()
+
+
+class ModernStyle(QProxyStyle):
+    """Dibuja indicadores de checkbox y flechas nítidas sin recursos externos."""
+
+    def __init__(self, theme_name="Claro"):
+        super().__init__("Fusion")
+        self.theme_name = theme_name
+
+    def set_theme(self, theme_name):
+        self.theme_name = theme_name
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        t = tokens(self.theme_name)
+        if element == QStyle.PE_IndicatorCheckBox:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            rect = QRectF(option.rect).adjusted(0.8, 0.8, -0.8, -0.8)
+            checked = bool(option.state & QStyle.State_On)
+            enabled = bool(option.state & QStyle.State_Enabled)
+            if not enabled:
+                border = t["border"]
+                fill = t["disabled_bg"]
+            elif checked:
+                border = t["accent"]
+                fill = t["accent"]
+            elif option.state & QStyle.State_MouseOver:
+                border = t["accent"]
+                fill = t["surface"]
+            else:
+                border = t["muted"]
+                fill = t["surface"]
+            painter.setPen(QPen(QColor(border), 1.5))
+            painter.setBrush(QColor(fill))
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+            if checked:
+                tick = QColor(t["accent_text"] if enabled else t["disabled_text"])
+                painter.setPen(QPen(tick, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                cx = rect.center().x()
+                cy = rect.center().y()
+                painter.drawLine(QPointF(rect.left() + 2.8, cy + 0.2), QPointF(cx - 0.7, rect.bottom() - 2.8))
+                painter.drawLine(QPointF(cx - 0.7, rect.bottom() - 2.8), QPointF(rect.right() - 2.8, rect.top() + 3.0))
+            painter.restore()
+            return
+        if element in (
+            QStyle.PE_IndicatorArrowDown,
+            QStyle.PE_IndicatorSpinUp,
+            QStyle.PE_IndicatorSpinDown,
+        ):
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            enabled = bool(option.state & QStyle.State_Enabled)
+            color = QColor(t["muted"] if enabled else t["disabled_text"])
+            painter.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            cx = option.rect.center().x()
+            cy = option.rect.center().y()
+            if element == QStyle.PE_IndicatorSpinUp:
+                painter.drawLine(QPointF(cx - 3.2, cy + 1.5), QPointF(cx, cy - 1.8))
+                painter.drawLine(QPointF(cx, cy - 1.8), QPointF(cx + 3.2, cy + 1.5))
+            else:
+                painter.drawLine(QPointF(cx - 3.4, cy - 1.5), QPointF(cx, cy + 2.0))
+                painter.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 3.4, cy - 1.5))
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+

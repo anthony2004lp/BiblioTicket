@@ -225,7 +225,7 @@ def test_upgrade_populated_0003(tmp_path):
             assert not c.exec_driver_sql("pragma foreign_key_check").all()
             assert (
                 c.exec_driver_sql("select version_num from alembic_version").scalar()
-                == "0005"
+                == "0006"
             )
     finally:
         store.close()

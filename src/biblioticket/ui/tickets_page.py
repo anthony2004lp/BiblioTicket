@@ -1,11 +1,11 @@
 """Tabla de tickets, filtros combinables y detalle."""
 
 from PySide6.QtCore import QDate, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QComboBox,
     QDateEdit,
     QDialog,
     QFormLayout,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -27,6 +28,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from biblioticket.application.tickets import PendingFilesError
 from biblioticket.domain.ticket import STATES
 
+from .design import (
+    ChoiceBox,
+    WrappingRow,
+    fit_dialog,
+    make_badge,
+    make_card,
+    priority_tone,
+    status_tone,
+    tone_colors,
+)
 from .tickets import Editor, EvidenceDialog, ask, button, show_error
 from .work import perform
 
@@ -55,7 +66,7 @@ class TicketPage(QWidget):
     def __init__(self, store, window):
         super().__init__()
         self.store = store
-        self.window = window
+        self.main_window = window
         self.page_size = 100
         self.page = 0
         self.order = "actualizado"
@@ -64,86 +75,78 @@ class TicketPage(QWidget):
         self.timer.setSingleShot(True)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
+
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header_text = QVBoxLayout()
+        header_text.setSpacing(2)
         title = QLabel("Tickets")
         title.setObjectName("Title")
-        layout.addWidget(title)
+        header_text.addWidget(title)
         subtitle = QLabel(
             "Busque por código, texto o clasificación. Los filtros se combinan."
         )
         subtitle.setObjectName("Subtitle")
-        layout.addWidget(subtitle)
+        subtitle.setWordWrap(True)
+        header_text.addWidget(subtitle)
+        top.addLayout(header_text, 1)
 
+        self.primary = QPushButton("+ Nuevo ticket")
+        self.primary.setObjectName("Primary")
+        self.primary.clicked.connect(lambda: self.action(self.new))
+        top.addWidget(self.primary)
+        catalogs_btn = button(top, "Catálogos", lambda: self.action(self.catalogs))
+        catalogs_btn.setObjectName("Secondary")
+        layout.addLayout(top)
+
+        filter_card, filter_box = make_card("FilterCard", margins=(14, 12, 14, 12), spacing=10)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(10)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Buscar código, solicitante, asunto, texto…")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.changed)
         self.search.returnPressed.connect(self.refresh)
-        layout.addWidget(self.search)
+        search_row.addWidget(self.search, 1)
+        self.count = QLabel("0 resultados")
+        self.count.setObjectName("Badge")
+        self.count.setProperty("tone", "accent")
+        search_row.addWidget(self.count)
+        clear_btn = button(search_row, "Limpiar", self.clear_filters)
+        clear_btn.setToolTip("Restablecer todos los filtros")
+        filter_box.addLayout(search_row)
 
-        filters = QHBoxLayout()
         self.state = self.combo("Todos los estados", STATES)
         self.priority = self.combo(
             "Todas las prioridades", ("Baja", "Media", "Alta", "Urgente")
         )
-        self.principal = QComboBox()
-        self.tipo = QComboBox()
-        self.subtipo = QComboBox()
-        self.person = QComboBox()
+        self.principal = ChoiceBox()
+        self.tipo = ChoiceBox()
+        self.subtipo = ChoiceBox()
         self.tag = QLineEdit()
         self.tag.setPlaceholderText("Etiqueta")
-        self.tag.setMaximumWidth(120)
         self.tag.textChanged.connect(self.changed)
-        self.evidence = QComboBox()
-        for label, value in (
-            ("Cualquier evidencia", None),
-            ("Con evidencias", True),
-            ("Sin evidencias", False),
-        ):
-            self.evidence.addItem(label, value)
+        self.no_evidence = QCheckBox("Sin evidencia")
+        self.no_evidence.toggled.connect(self.changed)
+
+        row = WrappingRow()
+        for control in (self.state, self.priority, self.tag, self.principal, self.tipo, self.subtipo):
+            if isinstance(control, ChoiceBox):
+                control.setSizeAdjustPolicy(ChoiceBox.AdjustToContents)
+            row.addWidget(control)
+        filter_box.addLayout(row)
+
         self.favorite = QCheckBox("Favoritos")
         self.favorite.toggled.connect(self.changed)
         self.review = QCheckBox("Solo por revisar")
+        self.classified = QCheckBox("Solo clasificados")
+        self.valid_duration = QCheckBox("Con duración válida")
         self.trash = QCheckBox("Papelera")
         self.restore_only = QCheckBox("Solo restaurados")
-        self.restore_only.setEnabled(False)
-        self.trash.toggled.connect(self.restore_only.setEnabled)
         self.restore_only.toggled.connect(self.changed)
-        self.fill_categories(self.principal, "principales")
-        self.fill_categories(self.tipo, "tipo")
-        self.fill_categories(self.subtipo, "subtipo")
-        self.person.addItem("Todos los solicitantes", None)
-        for row in store.tickets.rows("solicitantes"):
-            self.person.addItem(
-                " · ".join(
-                    filter(
-                        None, (row["nombre"], row["empresa"], row["user"], row["email"])
-                    )
-                ),
-                row["id"],
-            )
-        for widget in (
-            self.state,
-            self.priority,
-            self.principal,
-            self.tipo,
-            self.subtipo,
-            self.person,
-            self.tag,
-        ):
-            filters.addWidget(widget)
-        layout.addLayout(filters)
-        filters = QHBoxLayout()
-        filters.addWidget(self.favorite)
-        filters.addWidget(self.evidence)
-        filters.addWidget(self.review)
-        filters.addWidget(self.trash)
-        filters.addWidget(self.restore_only)
-        button(filters, "Limpiar", self.clear_filters)
-        filters.addStretch()
-        layout.addLayout(filters)
-
-        dates = QHBoxLayout()
         self.by_date = QCheckBox("Rango de registro")
         self.unknown_date = QCheckBox("Fecha desconocida")
         self.unknown_date.toggled.connect(self.changed)
@@ -153,11 +156,7 @@ class TicketPage(QWidget):
         self.by_date.toggled.connect(
             lambda on: self.unknown_date.setChecked(False) if on else None
         )
-        dates.addWidget(self.unknown_date)
-        self.classified = QCheckBox("Solo clasificados")
-        self.valid_duration = QCheckBox("Con duración válida")
         for control in (self.classified, self.valid_duration):
-            filters.addWidget(control)
             control.toggled.connect(self.changed)
         self.classified.toggled.connect(
             lambda on: self.review.setChecked(False) if on else None
@@ -165,17 +164,37 @@ class TicketPage(QWidget):
         self.review.toggled.connect(
             lambda on: self.classified.setChecked(False) if on else None
         )
+
+        flags_row = WrappingRow()
+        flags_row.setSpacing(12)
+        for widget in (
+            self.no_evidence,
+            self.favorite,
+            self.review,
+            self.classified,
+            self.valid_duration,
+            self.trash,
+            self.restore_only,
+            self.unknown_date,
+        ):
+            flags_row.addWidget(widget)
+        filter_box.addLayout(flags_row)
+
         self.date_from = QDateEdit(QDate.currentDate().addMonths(-1))
         self.date_to = QDateEdit(QDate.currentDate())
         for edit in (self.date_from, self.date_to):
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("yyyy-MM-dd")
+            edit.setMinimumWidth(126)
             edit.setEnabled(False)
         self.by_date.toggled.connect(self.date_from.setEnabled)
         self.by_date.toggled.connect(self.date_to.setEnabled)
         self.by_date.toggled.connect(self.changed)
         self.date_from.dateChanged.connect(self.changed)
         self.date_to.dateChanged.connect(self.changed)
+
+        dates = QHBoxLayout()
+        dates.setSpacing(8)
         for widget in (
             self.by_date,
             QLabel("Desde"),
@@ -185,20 +204,18 @@ class TicketPage(QWidget):
         ):
             dates.addWidget(widget)
         dates.addStretch()
-        self.count = QLabel()
-        self.count.setObjectName("Subtitle")
-        dates.addWidget(self.count)
-        layout.addLayout(dates)
+        filter_box.addLayout(dates)
+        layout.addWidget(filter_card)
+
         self.state.currentIndexChanged.connect(lambda _: self.changed())
         self.priority.currentIndexChanged.connect(lambda _: self.changed())
         self.principal.currentIndexChanged.connect(self.principal_changed)
         self.tipo.currentIndexChanged.connect(self.tipo_changed)
         self.subtipo.currentIndexChanged.connect(lambda _: self.changed())
-        self.person.currentIndexChanged.connect(lambda _: self.changed())
-        self.evidence.currentIndexChanged.connect(lambda _: self.changed())
         self.review.toggled.connect(lambda _: self.changed())
         self.trash.toggled.connect(lambda _: self.changed())
 
+        table_card, table_box = make_card("SectionCard", margins=(12, 12, 12, 12), spacing=10)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -207,13 +224,17 @@ class TicketPage(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(False)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.horizontalHeader().setSortIndicatorShown(True)
+        self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSortIndicator(9, Qt.DescendingOrder)
         self.table.horizontalHeader().sectionClicked.connect(self.sort_by)
-        self.table.doubleClicked.connect(lambda _: self.action(self.detail))
+        self.table.doubleClicked.connect(
+            lambda index: self.action(lambda: self.detail(index.data(Qt.UserRole)))
+        )
         self.table.itemSelectionChanged.connect(self.update_actions)
-        layout.addWidget(self.table, 1)
+        table_box.addWidget(self.table, 1)
 
         pager = QHBoxLayout()
         self.previous = QPushButton("Anterior")
@@ -223,42 +244,45 @@ class TicketPage(QWidget):
         self.page_label = QLabel()
         self.page_label.setObjectName("Subtitle")
         pager.addWidget(self.previous)
-        pager.addWidget(self.next)
         pager.addWidget(self.page_label)
+        pager.addWidget(self.next)
         pager.addStretch()
-        layout.addLayout(pager)
+        table_box.addLayout(pager)
+        layout.addWidget(table_card, 1)
 
-        actions = QHBoxLayout()
-        self.primary = QPushButton("Nuevo ticket")
-        self.primary.setObjectName("Primary")
-        self.primary.clicked.connect(lambda: self.action(self.new))
-        actions.addWidget(self.primary)
+        actions_card, actions_box = make_card("Card", margins=(12, 10, 12, 10), spacing=8)
+        self.selection_hint = QLabel()
+        actions_box.addWidget(self.selection_hint)
+        actions_row = WrappingRow()
+        actions_row.setSpacing(8)
         self.selection_actions = []
         for label, function in (
-            ("Editar", self.edit),
             ("Detalle", self.detail),
+            ("Editar", self.edit),
             ("Evidencias", self.evidences),
-            ("Papelera / restaurar", self.trash_ticket),
+            ("Favorito", self.toggle_favorite),
             ("Sincronizar", self.sync),
             ("Biblioteca", self.validate),
             ("Recordatorio", self.reminder),
             ("Exportar ZIP", self.export_zip),
+            ("Papelera / restaurar", self.trash_ticket),
         ):
-            if label == "Sincronizar":
-                layout.addLayout(actions)
-                actions = QHBoxLayout()
-            self.selection_actions.append(
-                button(actions, label, lambda _, f=function: self.action(f))
-            )
-        self.selection_actions.append(
-            button(actions, "Favorito", lambda: self.action(self.toggle_favorite))
-        )
-        button(actions, "Catálogos", lambda: self.action(self.catalogs))
-        layout.addLayout(actions)
+            btn = button(actions_row, label, lambda _, f=function: self.action(f))
+            if label == "Detalle":
+                btn.setObjectName("Secondary")
+            elif label == "Papelera / restaurar":
+                btn.setObjectName("Danger")
+            self.selection_actions.append(btn)
+        actions_box.addLayout(actions_row)
+        layout.addWidget(actions_card)
         self.refresh()
 
+    def _theme_name(self):
+        selector = getattr(self.main_window, "theme_selector", None)
+        return selector.currentText() if selector else "Claro"
+
     def combo(self, label, values):
-        widget = QComboBox()
+        widget = ChoiceBox()
         widget.addItem(label, None)
         if label == "Todos los estados":
             widget.addItem(
@@ -271,7 +295,6 @@ class TicketPage(QWidget):
                     "Por consultar",
                 ),
             )
-        if label == "Todos los estados":
             from biblioticket.application.search import OPEN_STATES
 
             for title, group in (
@@ -354,9 +377,8 @@ class TicketPage(QWidget):
         self.principal.setCurrentIndex(0)
         self.tipo.setCurrentIndex(0)
         self.subtipo.setCurrentIndex(0)
-        self.person.setCurrentIndex(0)
         self.tag.clear()
-        self.evidence.setCurrentIndex(0)
+        self.no_evidence.setChecked(False)
         self.favorite.setChecked(False)
         self.unknown_date.setChecked(False)
         self.classified.setChecked(False)
@@ -394,9 +416,8 @@ class TicketPage(QWidget):
             "principal": self.principal.currentData(),
             "tipo": self.tipo.currentData(),
             "subtipo": self.subtipo.currentData(),
-            "solicitante": self.person.currentData(),
             "tag": self.tag.text().strip() or None,
-            "has_evidence": self.evidence.currentData(),
+            "has_evidence": False if self.no_evidence.isChecked() else None,
             "trash_only": self.trash.isChecked(),
             "restored_only": self.restore_only.isChecked(),
             "unknown_date": self.unknown_date.isChecked(),
@@ -420,22 +441,10 @@ class TicketPage(QWidget):
         }
 
     def refresh(self):
+        self.timer.stop()
         self.fill_categories(self.principal, "principales")
         self.fill_categories(self.tipo, "tipo", self.principal.currentData())
         self.fill_categories(self.subtipo, "subtipo", self.tipo.currentData())
-        selected_person = self.person.currentData()
-        self.person.blockSignals(True)
-        self.person.clear()
-        self.person.addItem("Todos los solicitantes", None)
-        for person in self.store.tickets.rows("solicitantes"):
-            self.person.addItem(
-                " · ".join(
-                    filter(None, (person["nombre"], person["empresa"], person["user"]))
-                ),
-                person["id"],
-            )
-        self.person.setCurrentIndex(max(0, self.person.findData(selected_person)))
-        self.person.blockSignals(False)
         try:
             rows = self.store.search.tickets(
                 **self.filters(),
@@ -453,7 +462,8 @@ class TicketPage(QWidget):
             return
         more = len(rows) > self.page_size
         rows = rows[: self.page_size]
-        selected = self.current_id()
+        selected = {index.data(Qt.UserRole) for index in self.table.selectionModel().selectedRows()}
+        theme_name = self._theme_name()
         self.table.setRowCount(0)
         for row in rows:
             position = self.table.rowCount()
@@ -481,8 +491,16 @@ class TicketPage(QWidget):
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 item.setData(Qt.UserRole, row["id"])
-                if column in (0, 7, 8):
+                if column in (0, 4, 5, 7, 8):
                     item.setTextAlignment(Qt.AlignCenter)
+                if column == 4:
+                    bg, fg = tone_colors(status_tone(row["estado"]), theme_name)
+                    item.setBackground(QBrush(QColor(bg)))
+                    item.setForeground(QBrush(QColor(fg)))
+                elif column == 5:
+                    bg, fg = tone_colors(priority_tone(row["prioridad"]), theme_name)
+                    item.setBackground(QBrush(QColor(bg)))
+                    item.setForeground(QBrush(QColor(fg)))
                 self.table.setItem(position, column, item)
         self.table.resizeColumnsToContents()
         self.table.setColumnWidth(2, min(340, max(180, self.table.columnWidth(2))))
@@ -491,17 +509,19 @@ class TicketPage(QWidget):
         self.previous.setEnabled(self.page > 0)
         self.next.setEnabled(more)
         if selected:
+            from PySide6.QtCore import QItemSelectionModel
+
             for position in range(self.table.rowCount()):
-                if self.table.item(position, 0).data(Qt.UserRole) == selected:
-                    self.table.selectRow(position)
-                    break
+                if self.table.item(position, 0).data(Qt.UserRole) in selected:
+                    self.table.selectionModel().select(
+                        self.table.model().index(position, 0),
+                        QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                    )
         self.update_actions()
 
     def current_id(self):
-        row = self.table.currentRow()
-        if row < 0 or not self.table.item(row, 0):
-            return None
-        return self.table.item(row, 0).data(Qt.UserRole)
+        selected = self.table.selectionModel().selectedRows()
+        return selected[0].data(Qt.UserRole) if selected else None
 
     def current(self):
         key = self.current_id()
@@ -518,11 +538,20 @@ class TicketPage(QWidget):
         edit_catalogs(self, self.store.tickets)
 
     def toggle_favorite(self):
-        self.store.knowledge.toggle_favorite(self.current()["id"])
+        ticket = self.current()
+        added = self.store.knowledge.toggle_favorite(ticket["id"])
+        status = "en favoritos" if added else "retirado de favoritos"
+        self.main_window.notify(f"{ticket['codigo']} {status}.")
 
     def update_actions(self):
+        count = len(self.table.selectionModel().selectedRows())
+        self.selection_hint.setText(
+            "Seleccione un ticket para ver sus acciones." if not count
+            else f"{count} tickets seleccionados" if count > 1
+            else "Acciones del ticket seleccionado"
+        )
         for control in self.selection_actions:
-            control.setEnabled(self.current_id() is not None)
+            control.setEnabled(count == 1 or (count > 1 and control.text() == "Exportar ZIP"))
 
     def state_index(self, states):
         """Localiza la opción de estado sin depender de findData con tuplas."""
@@ -566,11 +595,8 @@ class TicketPage(QWidget):
         )
         subtipo = filters.get("subtipo")
         self.subtipo.setCurrentIndex(self.subtipo.findData(subtipo) if subtipo else 0)
-        person = filters.get("solicitante")
-        self.person.setCurrentIndex(self.person.findData(person) if person else 0)
         self.tag.setText(filters.get("tag") or "")
-        evidence = filters.get("has_evidence")
-        self.evidence.setCurrentIndex(0 if evidence is None else 1 if evidence else 2)
+        self.no_evidence.setChecked(filters.get("has_evidence") is False)
         self.favorite.setChecked(bool(filters.get("favorite")))
         self.unknown_date.setChecked(bool(filters.get("unknown_date")))
         self.classified.setChecked(filters.get("pending_review") is False)
@@ -596,8 +622,8 @@ class TicketPage(QWidget):
             raise ValueError("Complete la sincronización pendiente antes de editar.")
         Editor(self.store.tickets, ticket, self).exec()
 
-    def detail(self):
-        ticket = self.current()
+    def detail(self, key=None):
+        ticket = self.store.tickets.rows("tickets", id=key)[0] if key is not None else self.current()
         TicketDetail(self.store, ticket, self).exec()
 
     def evidences(self):
@@ -694,14 +720,29 @@ class TicketDetail(QDialog):
         self.store = store
         self.ticket = ticket
         self.setWindowTitle(ticket["codigo"])
-        self.resize(880, 640)
+        fit_dialog(self, 900, 660)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        header_row = QHBoxLayout()
         header = QLabel(f"{ticket['codigo']} · {ticket['estado']}")
         header.setObjectName("Title")
-        layout.addWidget(header)
+        header_row.addWidget(header)
+        header_row.addWidget(
+            make_badge(ticket["estado"], status_tone(ticket["estado"]))
+        )
+        header_row.addWidget(
+            make_badge(
+                f"Prioridad: {ticket['prioridad']}",
+                priority_tone(ticket["prioridad"]),
+            )
+        )
+        header_row.addStretch()
+        layout.addLayout(header_row)
+
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
-        from PySide6.QtWidgets import QScrollArea
 
         summary_scroll = QScrollArea()
         summary_scroll.setWidgetResizable(True)
@@ -710,22 +751,31 @@ class TicketDetail(QDialog):
         self.tabs.addTab(self.markdown(), "Markdown")
         self.tabs.addTab(self.history(), "Historial")
         self.tabs.addTab(self.similar(), "Casos similares")
-        actions = QHBoxLayout()
+
+        actions = WrappingRow()
+        actions.setSpacing(8)
         for label, field in (
             ("Copiar solicitud", "solicitud"),
             ("Copiar resolución", "resolucion"),
         ):
-            button(
+            btn = button(
                 actions,
                 label,
                 lambda _, f=field: QApplication.clipboard().setText(
                     self.ticket[f] or ""
                 ),
             )
+            btn.setObjectName("Secondary")
         if store.knowledge.eligible(ticket) and not ticket["conocimiento_validado"]:
-            button(actions, "Validar solución", self.validate_solution)
+            val_btn = button(actions, "Validar solución", self.validate_solution)
+            val_btn.setObjectName("Primary")
         button(actions, "Abrir carpeta", self.open_folder)
-        actions.addStretch()
+        evidences = store.tickets.rows("evidencias", ticket_id=ticket["id"], eliminado_en=None)
+        evidence_button = button(
+            actions, f"Ver evidencias ({len(evidences)})",
+            lambda: EvidenceDialog(store.tickets, ticket, self, read_only=True).exec(),
+        )
+        evidence_button.setEnabled(bool(evidences))
         button(actions, "Cerrar", self.accept)
         layout.addLayout(actions)
 
@@ -744,7 +794,13 @@ class TicketDetail(QDialog):
 
     def summary(self):
         widget = QWidget()
-        form = QFormLayout(widget)
+        container = QVBoxLayout(widget)
+        container.setContentsMargins(12, 12, 12, 12)
+        container.setSpacing(12)
+
+        meta_card, meta_box = make_card("SectionCard")
+        form = QFormLayout()
+        form.setSpacing(8)
         names = {}
         with self.store.engine.connect() as c:
             for level, field in (
@@ -764,6 +820,7 @@ class TicketDetail(QDialog):
             ("USER", self.ticket["user"]),
             ("EMAIL", self.ticket["email"]),
             ("Asunto", self.ticket["asunto"]),
+            ("Palabras clave", self.ticket["palabras_clave"]),
             ("Principal", names["principal"]),
             ("Tipo", names["tipo"]),
             ("Subtipo", names["subtipo"]),
@@ -771,6 +828,9 @@ class TicketDetail(QDialog):
             ("Prioridad", self.ticket["prioridad"]),
             ("Fecha de registro", self.ticket["fecha_registro"] or "Desconocida"),
             ("Fecha de resolución", self.ticket["fecha_resolucion"]),
+            ("Creado", self.ticket["creado_en"]),
+            ("Actualizado", self.ticket["actualizado_en"]),
+            ("En papelera desde", self.ticket["eliminado_en"]),
             ("Revisión pendiente", "Sí" if self.ticket["revision_pendiente"] else "No"),
             (
                 "Validado en biblioteca",
@@ -779,7 +839,14 @@ class TicketDetail(QDialog):
         ):
             field = QLabel(str(value or ""))
             field.setWordWrap(True)
+            field.setTextInteractionFlags(Qt.TextSelectableByMouse)
             form.addRow(label + ":", field)
+        meta_box.addLayout(form)
+        container.addWidget(meta_card)
+
+        text_card, text_box = make_card("SectionCard")
+        text_form = QFormLayout()
+        text_form.setSpacing(10)
         for label, key in (
             ("Solicitud", "solicitud"),
             ("Diagnóstico", "diagnostico"),
@@ -788,8 +855,11 @@ class TicketDetail(QDialog):
         ):
             view = QTextBrowser()
             view.setPlainText(self.ticket[key] or "")
-            view.setFixedHeight(90)
-            form.addRow(label + ":", view)
+            view.setMinimumHeight(90)
+            view.setMaximumHeight(130)
+            text_form.addRow(label + ":", view)
+        text_box.addLayout(text_form)
+        container.addWidget(text_card)
         return widget
 
     def markdown(self):
@@ -798,6 +868,7 @@ class TicketDetail(QDialog):
         from biblioticket.infrastructure.ticket_files import digest
 
         view = QTextBrowser()
+        view.setObjectName("MonoPreview")
         from biblioticket.infrastructure.filesystem import checked
 
         path = checked(
@@ -817,6 +888,7 @@ class TicketDetail(QDialog):
 
     def history(self):
         widget = QListWidget()
+        widget.setAlternatingRowColors(True)
         for row in self.store.tickets.rows(
             "historial_tickets", ticket_id=self.ticket["id"]
         ):
@@ -825,6 +897,7 @@ class TicketDetail(QDialog):
 
     def similar(self):
         widget = QListWidget()
+        widget.setAlternatingRowColors(True)
         for row in self.store.search.similar(self.ticket):
             widget.addItem(
                 f"{row['codigo']} · {row['estado']} · {row['asunto'] or row['solicitud'][:80]}"
@@ -845,4 +918,4 @@ class TicketDetail(QDialog):
 
         path = self.store.tickets.folder(self.ticket["codigo"])
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            raise ValueError("Windows no pudo abrir la carpeta.")
+            show_error(self, ValueError("Windows no pudo abrir la carpeta."))

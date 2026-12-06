@@ -13,6 +13,8 @@ from sqlalchemy import MetaData, select
 from biblioticket.domain.ticket import FIELDS, LEVELS, PERSON, manual_fields
 from biblioticket.infrastructure.filesystem import checked
 from biblioticket.infrastructure.ticket_files import atomic_write, digest, markdown
+from biblioticket.infrastructure.word_documents import DOCX_MIME, document_text
+from biblioticket.infrastructure.workbooks import XLSX_MIME, open_evidence_workbook
 
 
 def now():
@@ -102,7 +104,8 @@ class Tickets:
 
     @serialized
     def save(
-        self, data, key=None, *, person=None, reason="", confirmed=False, version=None
+        self, data, key=None, *, person=None, reason="", confirmed=False, version=None,
+        attachments=(),
     ):
         with self.store.engine.begin() as c:
             old = (
@@ -229,6 +232,11 @@ class Tickets:
             if reason:
                 detail["motivo"] = reason
             self.tags(c, key, v["palabras_clave"])
+            for replaced_id, source in attachments:
+                path = checked(Path(source))
+                with path.open("rb") as stream:
+                    content = stream.read(self.image_limit() + 1)
+                self._queue_evidence(c, key, path.name, content, replaced_id)
             self.audit(
                 c,
                 key,
@@ -316,7 +324,7 @@ class Tickets:
             )
 
     def evidence_path(self, code, filename):
-        if not re.fullmatch(r"[0-9a-f]{32}\.(png|jpe?g|webp)", filename):
+        if not re.fullmatch(r"[0-9a-f]{32}\.(png|jpe?g|webp|xlsx|docx)", filename):
             raise ValueError("Ruta de evidencia inválida.")
         return checked(self.folder(code) / "evidencias" / filename)
 
@@ -348,30 +356,45 @@ class Tickets:
             raise ValueError("La imagen está dañada o excede los límites.") from exc
         return "image/" + formats[suffix]
 
+    def _queue_evidence(self, c, key, name, data, replaced_id=None):
+        suffix = Path(name).suffix.lower()
+        if Path(name).name != name or not 0 < len(data) <= self.image_limit():
+            raise ValueError("Revise el nombre y el tamaño de la evidencia.")
+        if suffix == ".docx":
+            document_text(data)
+            mime = DOCX_MIME
+        elif suffix == ".xlsx":
+            open_evidence_workbook(data).close()
+            mime = XLSX_MIME
+        else:
+            mime = self.image_mime(name, data)
+        if replaced_id is not None:
+            result = c.execute(self.e.update().filter_by(
+                ticket_id=key, id=replaced_id, eliminado_en=None
+            ).values(eliminado_en=now()))
+            if result.rowcount != 1:
+                raise ValueError("La evidencia elegida ya no está disponible.")
+        eid = c.execute(self.e.insert().values(
+            ticket_id=key, nombre_original=name, nombre_visible=name,
+            archivo=uuid4().hex + suffix, mime=mime, bytes=len(data),
+            sha256=digest(data), creado_en=now(),
+        )).lastrowid
+        c.execute(self.tables["evidencias_pendientes"].insert().values(
+            evidencia_id=eid, contenido=data
+        ))
+        if replaced_id is None:
+            self.audit(c, key, "Adjuntar evidencia", str(eid))
+        else:
+            self.audit(c, key, "Reemplazar evidencia", f"{replaced_id} → {eid}")
+
     @serialized
     def attach(self, key, name, data):
-        mime = self.image_mime(name, data)
-        suffix = Path(name).suffix.lower()
         with self.store.engine.begin() as c:
             self.ready(c, key)
             if c.scalar(select(self.t.c.eliminado_en).filter_by(id=key)):
                 raise ValueError("Ticket en papelera.")
-            eid = c.execute(
-                self.e.insert().values(
-                    ticket_id=key,
-                    nombre_original=name,
-                    nombre_visible=name,
-                    archivo=uuid4().hex + suffix,
-                    mime=mime,
-                    bytes=len(data),
-                    sha256=digest(data),
-                    creado_en=now(),
-                )
-            ).lastrowid
-            self.audit(c, key, "Adjuntar evidencia", str(eid))
-            c.execute(
-                self.q.insert().values(ticket_id=key, evidencia_id=eid, contenido=data)
-            )
+            self._queue_evidence(c, key, name, data)
+            c.execute(self.q.insert().values(ticket_id=key))
         self.sync(key)
 
     @serialized
@@ -414,17 +437,19 @@ class Tickets:
                 .mappings()
                 .all()
             )
-            for e in evidence:
-                if op and e["id"] == op["evidencia_id"]:
-                    if digest(op["contenido"]) != e["sha256"]:
-                        raise ValueError(
-                            "La evidencia pendiente no coincide con su hash."
-                        )
-                    directory = checked(folder / "evidencias")
-                    directory.mkdir(exist_ok=True)
-                    atomic_write(
-                        self.evidence_path(t["codigo"], e["archivo"]), op["contenido"]
-                    )
+            pending = self.tables["evidencias_pendientes"]
+            queued = c.execute(select(pending, self.e.c.archivo, self.e.c.sha256)
+                               .join(self.e, self.e.c.id == pending.c.evidencia_id)
+                               .where(self.e.c.ticket_id == key)).mappings().all()
+            for entry in queued:
+                if digest(entry["contenido"]) != entry["sha256"]:
+                    raise ValueError("La evidencia pendiente no coincide con su hash.")
+                target = self.evidence_path(t["codigo"], entry["archivo"])
+                target.parent.mkdir(exist_ok=True)
+                atomic_write(target, entry["contenido"])
+            c.execute(pending.delete().where(pending.c.evidencia_id.in_(
+                select(self.e.c.id).filter_by(ticket_id=key)
+            )))
             originals = self.tables["originales_importacion"]
             items = self.tables["items_importacion"]
             for original in c.execute(

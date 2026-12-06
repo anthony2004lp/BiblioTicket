@@ -5,11 +5,11 @@ from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -36,8 +37,13 @@ from biblioticket.domain.ticket import (
 )
 from biblioticket.infrastructure.filesystem import checked
 from biblioticket.infrastructure.ticket_files import digest
+from biblioticket.infrastructure.word_documents import DOCX_MIME, document_text
+from biblioticket.infrastructure.workbooks import XLSX_MIME, open_evidence_workbook
 
+from .design import ChoiceBox, FilterChoiceBox, fit_dialog
 from .work import perform
+
+EVIDENCE_FILTER = "Evidencias (*.docx *.xlsx *.png *.jpg *.jpeg *.webp)"
 
 
 def ask(parent, title, message):
@@ -65,37 +71,55 @@ def show_error(parent, exc):
 
 
 class Editor(QDialog):
+    edit_attachments = True
+
     def __init__(self, service, record, parent):
         super().__init__(parent)
         self.service = service
         self.record = record or {}
         self.fields = {}
         self.setWindowTitle("Editar ticket" if record else "Nuevo ticket")
-        self.resize(650, 640)
+        fit_dialog(self, 920, 620)
         box = QVBoxLayout(self)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        panel = QWidget()
-        form = QFormLayout(panel)
-        scroll.setWidget(panel)
-        box.addWidget(scroll)
-        self.person = QComboBox()
-        self.person.setEditable(True)
-        self.person.setInsertPolicy(QComboBox.NoInsert)
-        self.person.addItem("Nuevo solicitante", None)
+        box.setContentsMargins(16, 16, 16, 16)
+        box.setSpacing(12)
+
+        tabs = QTabWidget()
+        box.addWidget(tabs, 1)
+        forms = []
+        for title in ("Solicitante", "Clasificación", "Solicitud", "Resolución"):
+            page = QWidget()
+            form = QFormLayout(page)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            form.setSpacing(8)
+            tabs.addTab(page, title)
+            forms.append(form)
+        person_form, class_form, request_form, closure_form = forms
+
+        self.person = FilterChoiceBox("Nuevo solicitante")
+        self.person.setToolTip(
+            "Escriba para filtrar el catálogo. Elija una persona para completar "
+            "nombre, empresa, usuario y correo."
+        )
         for p in service.rows("solicitantes"):
-            self.person.addItem(
-                " · ".join(str(p[k]) for k in PERSON if p[k]) + f" ({p['id']})", p["id"]
+            label = " · ".join(str(p[k]) for k in PERSON if p[k]) + f" ({p['id']})"
+            self.person.addItem(label, p["id"])
+            self.person.setItemData(
+                self.person.count() - 1, label, Qt.ToolTipRole
             )
-        self.person.completer().setFilterMode(Qt.MatchContains)
-        form.addRow("Catálogo de solicitantes", self.person)
-        for field in FIELDS:
+        person_form.addRow("Catálogo de solicitantes", self.person)
+        catalog_hint = QLabel(
+            "Elija una persona registrada para reutilizar nombre, empresa, usuario y "
+            "correo. Puede escribir para filtrar; si no existe, complete los datos "
+            "manualmente y el solicitante se registrará al guardar."
+        )
+        catalog_hint.setObjectName("Subtitle")
+        catalog_hint.setWordWrap(True)
+        person_form.addRow("", catalog_hint)
+
+        for field in ("codigo", *(f for f in FIELDS if f != "codigo")):
             if field in ("principal", "tipo", "subtipo", "estado", "prioridad"):
-                widget = QComboBox()
-                if field in ("principal", "tipo", "subtipo"):
-                    widget.setEditable(True)
-                    widget.setInsertPolicy(QComboBox.NoInsert)
-                    widget.completer().setFilterMode(Qt.MatchContains)
+                widget = ChoiceBox()
                 if field in ("estado", "prioridad"):
                     widget.addItems(STATES if field == "estado" else PRIORITIES)
                     if field == "estado" and self.record.get("historico"):
@@ -108,38 +132,123 @@ class Editor(QDialog):
             elif field in TEXT and field not in ("asunto", "palabras_clave"):
                 widget = QTextEdit()
                 widget.setAcceptRichText(False)
-                widget.setFixedHeight(75)
+                widget.setMinimumHeight(44)
                 widget.setPlainText(self.record.get(field) or "")
             else:
                 widget = QLineEdit(self.record.get(field) or "")
             self.fields[field] = widget
-            form.addRow(field.replace("_", " ").capitalize(), widget)
+
+            label_text = field.replace("_", " ").capitalize()
+            if field in ("codigo", *PERSON):
+                person_form.addRow(label_text, widget)
+            elif field in (
+                "principal",
+                "tipo",
+                "subtipo",
+                "estado",
+                "prioridad",
+                "fecha_registro",
+            ):
+                class_form.addRow(label_text, widget)
+            else:
+                form = request_form if field in ("asunto", "solicitud", "palabras_clave") else closure_form
+                form.addRow(label_text, widget)
+
         if self.record.get("historico"):
             closure = QLineEdit(self.record.get("fecha_resolucion") or "")
             closure.setPlaceholderText("AAAA-MM-DD · desconocida")
             self.fields["fecha_resolucion"] = closure
-            form.addRow("Fecha histórica de resolución", closure)
+            class_form.addRow("Fecha histórica de resolución", closure)
         self.fields["fecha_registro"].setPlaceholderText(
             "AAAA-MM-DD · desconocida"
             if self.record.get("historico")
             else "AAAA-MM-DD · hoy por defecto"
         )
-        self.person.setCurrentIndex(
-            max(0, self.person.findData(self.record.get("solicitante_id")))
-        )
+        self.person.select(self.record.get("solicitante_id"))
         self.person.currentIndexChanged.connect(self.fill_person)
         self.populate(0, True)
         for i, field in enumerate(("principal", "tipo")):
             self.fields[field].currentIndexChanged.connect(
                 lambda _, index=i: self.populate(index + 1)
             )
-        button(form, "Crear categoría…", self.new_category)
+        cat_btn = QPushButton("Crear categoría…")
+        cat_btn.setObjectName("Secondary")
+        cat_btn.clicked.connect(self.new_category)
+        class_form.addRow("", cat_btn)
+
+        if self.edit_attachments:
+            panel = QWidget()
+            evidence_layout = QVBoxLayout(panel)
+            evidence_hint = QLabel(
+                "Adjunte DOCX, XLSX o imágenes PNG/JPG/WEBP. Para cambiar una "
+                "evidencia existente, selecciónela y use «Reemplazar…»."
+            )
+            evidence_hint.setObjectName("Subtitle")
+            evidence_hint.setWordWrap(True)
+            evidence_layout.addWidget(evidence_hint)
+            self.files = QListWidget()
+            evidence_layout.addWidget(self.files)
+            if self.record.get("id"):
+                for e in service.rows("evidencias", ticket_id=self.record["id"], eliminado_en=None):
+                    item = QListWidgetItem(e["nombre_visible"], self.files)
+                    item.setData(Qt.UserRole, e["id"])
+                    item.setData(Qt.UserRole + 1, e["nombre_visible"])
+            actions = QHBoxLayout()
+            button(actions, "Adjuntar archivos…", self.choose_files)
+            replace = button(actions, "Reemplazar…", lambda: self.choose_files(True))
+            undo = button(actions, "Deshacer cambio", self.undo_file)
+            def update_buttons():
+                item = self.files.currentItem()
+                replace.setEnabled(item is not None)
+                undo.setEnabled(bool(item and item.data(Qt.UserRole + 2)))
+            self.files.itemSelectionChanged.connect(update_buttons)
+            self.files.itemChanged.connect(update_buttons)
+            update_buttons()
+            evidence_layout.addLayout(actions)
+            tabs.addTab(panel, "Evidencias")
+
         controls = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        save_btn = controls.button(QDialogButtonBox.Save)
+        if save_btn:
+            save_btn.setObjectName("Primary")
+            save_btn.setText("Guardar")
+        cancel_btn = controls.button(QDialogButtonBox.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("Cancelar")
         controls.accepted.connect(self.save)
         controls.rejected.connect(self.reject)
         box.addWidget(controls)
         self.initial = self.values()
         QShortcut(QKeySequence.Save, self, activated=self.save)
+
+    def choose_files(self, replace=False):
+        if replace:
+            path, _ = QFileDialog.getOpenFileName(self, "Reemplazar evidencia", "", EVIDENCE_FILTER)
+            paths = [path] if path else []
+        else:
+            paths, _ = QFileDialog.getOpenFileNames(self, "Adjuntar evidencias", "", EVIDENCE_FILTER)
+        for path in paths:
+            item = self.files.currentItem() if replace else QListWidgetItem(self.files)
+            original = item.data(Qt.UserRole + 1)
+            name = Path(path).name
+            item.setText(f"{original} → {name}" if original else f"{name} (por adjuntar)")
+            item.setData(Qt.UserRole + 2, path)
+            self.files.setCurrentItem(item)
+
+    def undo_file(self):
+        item = self.files.currentItem()
+        if item.data(Qt.UserRole) is None:
+            self.files.takeItem(self.files.row(item))
+        else:
+            item.setText(item.data(Qt.UserRole + 1))
+            item.setData(Qt.UserRole + 2, None)
+
+    def attachments(self):
+        if not self.edit_attachments:
+            return []
+        items = (self.files.item(i) for i in range(self.files.count()))
+        return [(item.data(Qt.UserRole), item.data(Qt.UserRole + 2)) for item in items
+                if item.data(Qt.UserRole + 2)]
 
     def populate(self, start, initial=False):
         fields = ("principal", "tipo", "subtipo")
@@ -181,14 +290,15 @@ class Editor(QDialog):
                 show_error(self, exc)
 
     def fill_person(self):
-        rows = self.service.rows("solicitantes", id=self.person.currentData())
+        person = self.person.selected_data()
+        rows = self.service.rows("solicitantes", id=person) if person else []
         for field in PERSON:
             self.fields[field].setText((rows[0][field] or "") if rows else "")
 
     def values(self):
         result = {}
         for f, w in self.fields.items():
-            if isinstance(w, QComboBox):
+            if isinstance(w, ChoiceBox):
                 result[f] = (
                     w.currentText() if f in ("estado", "prioridad") else w.currentData()
                 )
@@ -197,17 +307,12 @@ class Editor(QDialog):
         return result
 
     def reject(self):
-        if self.values() == self.initial or ask(
+        if (self.values() == self.initial and not self.attachments()) or ask(
             self, "Descartar cambios", "¿Descartar los cambios sin guardar?"
         ):
             super().reject()
 
     def save(self):
-        for field in ("principal", "tipo", "subtipo"):
-            selector = self.fields[field]
-            if selector.currentText() != selector.itemText(selector.currentIndex()):
-                show_error(self, ValueError("Seleccione una categoría del catálogo."))
-                return
         v = self.values()
         reason = ""
         confirmed = False
@@ -226,15 +331,17 @@ class Editor(QDialog):
                 if not ok:
                     return
         try:
+            self.person.clear_search()
             saved = perform(
                 self,
                 self.service.save,
                 v,
                 self.record.get("id"),
-                person=self.person.currentData() or 0,
+                person=self.person.selected_data() or 0,
                 version=self.record.get("version"),
                 reason=reason,
                 confirmed=confirmed,
+                attachments=self.attachments(),
             )
         except PendingFilesError as exc:
             show_error(self, exc)
@@ -260,13 +367,24 @@ class TicketDesk(QDialog):
         super().__init__(parent)
         self.s = service
         self.setWindowTitle("Tickets")
-        self.resize(840, 540)
+        fit_dialog(self, 860, 560)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         QShortcut(QKeySequence.New, self, activated=lambda: self.action(self.new))
+
+        top = QHBoxLayout()
+        title = QLabel("Tickets")
+        title.setObjectName("Title")
+        top.addWidget(title)
+        top.addStretch()
         self.trash = QCheckBox("Mostrar papelera")
-        layout.addWidget(self.trash)
+        top.addWidget(self.trash)
+        layout.addLayout(top)
+
         self.list = QListWidget()
-        layout.addWidget(self.list)
+        self.list.setAlternatingRowColors(True)
+        layout.addWidget(self.list, 1)
         self.trash.toggled.connect(self.refresh)
         for actions in (
             (
@@ -282,9 +400,14 @@ class TicketDesk(QDialog):
             ),
         ):
             row = QHBoxLayout()
+            row.setSpacing(8)
             layout.addLayout(row)
             for label, fn in actions:
-                button(row, label, lambda _, f=fn: self.action(f))
+                btn = button(row, label, lambda _, f=fn: self.action(f))
+                if label == "Nuevo":
+                    btn.setObjectName("Primary")
+                elif label == "Papelera / restaurar":
+                    btn.setObjectName("Danger")
         self.refresh()
 
     def action(self, fn):
@@ -351,6 +474,8 @@ class TicketDesk(QDialog):
         dialog = QDialog(self)
         dialog.setWindowTitle(t["codigo"])
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         text = QTextEdit()
         text.setReadOnly(True)
         if path.exists() and digest(path.read_bytes()) != t["md_hash"]:
@@ -363,17 +488,22 @@ class TicketDesk(QDialog):
             path.read_text(encoding="utf8") if path.exists() else "Markdown pendiente"
         )
         layout.addWidget(text)
+        copy_bar = QHBoxLayout()
         for field in ("solicitud", "resolucion"):
-            button(
-                layout,
+            btn = button(
+                copy_bar,
                 "Copiar " + field,
                 lambda _, f=field: QApplication.clipboard().setText(t[f] or ""),
             )
+            btn.setObjectName("Secondary")
+        copy_bar.addStretch()
+        layout.addLayout(copy_bar)
         history = QListWidget()
+        history.setAlternatingRowColors(True)
         for h in self.s.rows("historial_tickets", ticket_id=t["id"]):
             history.addItem(f"{h['fecha']} · {h['accion']} {h['detalle']}")
         layout.addWidget(history)
-        dialog.resize(720, 540)
+        fit_dialog(dialog, 740, 560)
         dialog.exec()
 
     def catalogs(self):
@@ -387,26 +517,64 @@ class TicketDesk(QDialog):
 
 
 class EvidenceDialog(QDialog):
-    def __init__(self, service, t, parent):
+    def __init__(self, service, t, parent, *, read_only=False):
         super().__init__(parent)
         self.s = service
         self.t = t
-        self.setWindowTitle("Evidencias")
-        self.setAcceptDrops(True)
-        QShortcut(QKeySequence.Paste, self, activated=lambda: self.action(self.paste))
+        self.setWindowTitle(f"Evidencias · {t['codigo']}")
+        fit_dialog(self, 620, 440)
+        self.setAcceptDrops(not read_only)
+        if not read_only:
+            QShortcut(QKeySequence.Paste, self, activated=lambda: self.action(self.paste))
+
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        drop_zone = QFrame()
+        drop_zone.setObjectName("DropZone")
+        dz_layout = QVBoxLayout(drop_zone)
+        dz_layout.setContentsMargins(12, 10, 12, 10)
+        dz_label = QLabel(
+            "Arrastre un DOCX, XLSX o una imagen PNG/JPG/WEBP. Use Ctrl+V para pegar una imagen."
+        )
+        dz_label.setObjectName("Subtitle")
+        dz_label.setAlignment(Qt.AlignCenter)
+        dz_label.setWordWrap(True)
+        dz_layout.addWidget(dz_label)
+        layout.addWidget(drop_zone)
+        drop_zone.setVisible(not read_only)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
         self.list = QListWidget()
-        layout.addWidget(self.list)
+        self.list.setAlternatingRowColors(True)
+        self.list.itemDoubleClicked.connect(lambda _: self.action(self.preview))
+        body.addWidget(self.list, 1)
+
+        side = QVBoxLayout()
+        side.setSpacing(8)
         for label, fn in (
-            ("Seleccionar imagen…", self.choose),
-            ("Límite de tamaño…", self.limit),
+            ("Adjuntar archivo…", self.choose),
             ("Pegar imagen", self.paste),
             ("Abrir vista previa", self.preview),
             ("Abrir archivo local", self.open_local),
             ("Renombrar", lambda: self.change(False)),
+            ("Límite de tamaño…", self.limit),
             ("Retirar", lambda: self.change(True)),
         ):
-            button(layout, label, lambda _, f=fn: self.action(f))
+            if read_only and fn not in (self.preview, self.open_local):
+                continue
+            btn = button(side, label, lambda _, f=fn: self.action(f))
+            if label == "Adjuntar archivo…":
+                btn.setObjectName("Primary")
+            elif label == "Pegar imagen":
+                btn.setObjectName("Secondary")
+            elif label == "Retirar":
+                btn.setObjectName("Danger")
+        side.addStretch()
+        body.addLayout(side)
+        layout.addLayout(body, 1)
         self.refresh()
 
     def refresh(self):
@@ -445,7 +613,7 @@ class EvidenceDialog(QDialog):
 
     def choose(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Imagen", "", "Imágenes (*.png *.jpg *.jpeg *.webp)"
+            self, "Adjuntar evidencia", "", EVIDENCE_FILTER
         )
         if path:
             self.file(path)
@@ -471,13 +639,13 @@ class EvidenceDialog(QDialog):
 
     def current(self):
         if self.list.currentRow() < 0:
-            raise ValueError("Seleccione una imagen.")
+            raise ValueError("Seleccione una evidencia.")
         return self.rows[self.list.currentRow()]
 
     def change(self, remove):
         r = self.current()
         if remove:
-            if not ask(self, "Retirar evidencia", "¿Retirar esta imagen del ticket?"):
+            if not ask(self, "Retirar evidencia", "¿Retirar esta evidencia del ticket?"):
                 return
             name = None
         else:
@@ -490,22 +658,49 @@ class EvidenceDialog(QDialog):
 
     def open_local(self):
         e = self.current()
+        if e["mime"] == XLSX_MIME:
+            self.preview()
+            return
         path = self.s.evidence_path(self.t["codigo"], e["archivo"])
         if digest(path.read_bytes()) != e["sha256"]:
             raise ValueError("El archivo ha cambiado. Revise el respaldo.")
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            raise ValueError("Windows no pudo abrir la imagen.")
+            raise ValueError("Windows no pudo abrir la evidencia.")
 
     def preview(self):
         e = self.current()
-        pix = QPixmap(str(self.s.evidence_path(self.t["codigo"], e["archivo"])))
+        data = self.s.evidence_path(self.t["codigo"], e["archivo"]).read_bytes()
+        if digest(data) != e["sha256"]:
+            raise ValueError("El archivo ha cambiado. Revise el respaldo.")
+        if e["mime"] == XLSX_MIME:
+            self.preview_workbook(e["nombre_visible"], data)
+            return
+        if e["mime"] == DOCX_MIME:
+            dialog = QDialog(self)
+            dialog.setWindowTitle(e["nombre_visible"])
+            layout = QVBoxLayout(dialog)
+            view = QTextEdit()
+            view.setReadOnly(True)
+            view.setPlainText(document_text(data) or "El documento no contiene texto en el cuerpo.")
+            layout.addWidget(view)
+            button(layout, "Cerrar", dialog.accept)
+            fit_dialog(dialog, 740, 520)
+            dialog.exec()
+            return
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            raise ValueError("No se pudo mostrar esta imagen.")
         dialog = QDialog(self)
+        dialog.setWindowTitle(e["nombre_visible"])
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
         area = QScrollArea()
         label = QLabel()
         label.setPixmap(pix)
         area.setWidget(label)
-        layout.addWidget(area)
+        layout.addWidget(area, 1)
+        zoom_bar = QHBoxLayout()
         for factor in (0.5, 1, 2):
 
             def zoom(_, scale=factor):
@@ -516,9 +711,52 @@ class EvidenceDialog(QDialog):
                 )
                 label.adjustSize()
 
-            button(layout, f"{factor * 100:g} %", zoom)
-        dialog.resize(640, 480)
+            button(zoom_bar, f"{factor * 100:g} %", zoom)
+        zoom_bar.addStretch()
+        button(zoom_bar, "Cerrar", dialog.accept)
+        layout.addLayout(zoom_bar)
+        fit_dialog(dialog, 680, 520)
         dialog.exec()
+
+    def preview_workbook(self, title, data):
+        from openpyxl.utils import get_column_letter
+        from PySide6.QtWidgets import QAbstractItemView, QTableWidget, QTableWidgetItem
+
+        book = open_evidence_workbook(data)
+        try:
+            dialog = QDialog(self)
+            dialog.setWindowTitle(title)
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(QLabel("Vista previa · primeras 100 filas y 20 columnas de cada hoja"))
+            sheets = ChoiceBox()
+            sheets.addItems([sheet.title for sheet in book.worksheets])
+            layout.addWidget(sheets)
+            table = QTableWidget()
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            layout.addWidget(table)
+
+            def show_sheet(name):
+                sheet = book[name]
+                columns = min(sheet.max_column or 20, 20)
+                table.clearContents()
+                table.setRowCount(0)
+                table.setColumnCount(columns)
+                table.setHorizontalHeaderLabels([get_column_letter(i + 1) for i in range(columns)])
+                for row, values in enumerate(sheet.iter_rows(
+                    max_row=min(sheet.max_row or 100, 100), max_col=columns, values_only=True
+                )):
+                    table.insertRow(row)
+                    for col, value in enumerate(values):
+                        if value is not None:
+                            table.setItem(row, col, QTableWidgetItem(str(value)))
+
+            sheets.currentTextChanged.connect(show_sheet)
+            show_sheet(sheets.currentText())
+            button(layout, "Cerrar", dialog.accept)
+            fit_dialog(dialog, 840, 520)
+            dialog.exec()
+        finally:
+            book.close()
 
 
 def edit_catalogs(self, service):

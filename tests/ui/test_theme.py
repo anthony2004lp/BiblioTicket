@@ -1,5 +1,4 @@
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QComboBox
 
 from biblioticket.application.store import Store
 from biblioticket.ui.window import Window
@@ -17,8 +16,8 @@ def test_theme(qtbot, tmp_path):
             return widget
 
         first = window()
-        first.findChild(QComboBox).setCurrentText("Oscuro")
+        first.theme_selector.setCurrentText("Oscuro")
         first.close()
-        assert window().findChild(QComboBox).currentText() == "Oscuro"
+        assert window().theme_selector.currentText() == "Oscuro"
     finally:
         store.close()

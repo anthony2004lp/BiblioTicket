@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QPlainTextEdit,
     QProgressDialog,
     QTableWidget,
@@ -24,20 +23,19 @@ from biblioticket.application.imports import Imports
 from biblioticket.domain.ticket import LEVELS, PRIORITIES, STATES
 from biblioticket.infrastructure.historical import IMAGES, safe_source
 
+from .design import fit_dialog, make_card
 from .tickets import Editor, ask, button, show_error
 from .work import FileWork, perform
 
 
 class Review(Editor):
+    edit_attachments = False
+
     def __init__(self, service, row, parent):
         self.row = row
         super().__init__(service, {**row.fields, "historico": 1}, parent)
         self.setWindowTitle("Revisar histórico · " + row.folder.name)
-        self.resolved_date = QLineEdit(str(row.fields.get("fecha_resolucion") or ""))
-        self.resolved_date.setPlaceholderText(
-            "Fecha de resolución histórica (AAAA-MM-DD), si se conoce"
-        )
-        self.layout().insertWidget(1, self.resolved_date)
+        self.resolved_date = self.fields["fecha_resolucion"]
         if row.person:
             self.person.setCurrentIndex(max(0, self.person.findData(row.person)))
 
@@ -65,13 +63,31 @@ class ImportDialog(QDialog):
         self.service = Imports(store)
         self.rows = []
         self.setWindowTitle("Importación histórica")
-        self.resize(1050, 600)
+        fit_dialog(self, 1080, 640)
         layout = QVBoxLayout(self)
-        layout.addWidget(
-            QLabel(
-                "Añada carpetas, revise los datos y marque los casos que desea importar."
-            )
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        top = QHBoxLayout()
+        header = QVBoxLayout()
+        header.setSpacing(2)
+        title = QLabel("Asistente de importación histórica")
+        title.setObjectName("Title")
+        header.addWidget(title)
+        subtitle = QLabel(
+            "Añada carpetas, revise los datos y marque los casos que desea importar."
         )
+        subtitle.setObjectName("Subtitle")
+        header.addWidget(subtitle)
+        top.addLayout(header, 1)
+
+        add_folder = button(top, "Añadir carpeta", lambda: self.invoke(lambda: self.pick(False)))
+        add_folder.setObjectName("Secondary")
+        add_root = button(top, "Añadir raíz", lambda: self.invoke(lambda: self.pick(True)))
+        add_root.setObjectName("Primary")
+        layout.addLayout(top)
+
+        table_card, table_box = make_card("SectionCard", margins=(12, 12, 12, 12), spacing=8)
         self.grid = QTableWidget(0, 7)
         self.grid.setHorizontalHeaderLabels(
             [
@@ -86,27 +102,30 @@ class ImportDialog(QDialog):
         )
         self.grid.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.grid.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.grid.setAlternatingRowColors(True)
+        self.grid.verticalHeader().setVisible(False)
+        self.grid.verticalHeader().setDefaultSectionSize(34)
         self.grid.cellDoubleClicked.connect(lambda *_: self.invoke(self.edit))
-        layout.addWidget(self.grid)
-        for actions in (
-            (
-                ("Añadir carpeta", lambda: self.pick(False)),
-                ("Añadir raíz", lambda: self.pick(True)),
-                ("Elegir texto", self.choose),
-                ("Revisar", self.edit),
-                ("Nombre de evidencia", self.label_image),
-            ),
-            (
-                ("Asignar a marcados", self.bulk),
-                ("Comparar y combinar", self.compare),
-                ("Importar marcados", self.commit),
-                ("Historial de lotes", self.history),
-            ),
+        table_box.addWidget(self.grid, 1)
+        layout.addWidget(table_card, 1)
+
+        actions_card, actions_box = make_card("Card", margins=(12, 10, 12, 10), spacing=8)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        for label, fn in (
+            ("Elegir texto", self.choose),
+            ("Revisar", self.edit),
+            ("Nombre de evidencia", self.label_image),
+            ("Asignar a marcados", self.bulk),
+            ("Comparar y combinar", self.compare),
+            ("Historial de lotes", self.history),
         ):
-            bar = QHBoxLayout()
-            layout.addLayout(bar)
-            for label, fn in actions:
-                button(bar, label, lambda _, f=fn: self.invoke(f))
+            button(bar, label, lambda _, f=fn: self.invoke(f))
+        bar.addStretch()
+        commit_btn = button(bar, "Importar marcados", lambda: self.invoke(self.commit))
+        commit_btn.setObjectName("Primary")
+        actions_box.addLayout(bar)
+        layout.addWidget(actions_card)
 
     def invoke(self, fn):
         try:
@@ -302,8 +321,12 @@ class ImportDialog(QDialog):
         ]
         dialog = QDialog(self)
         dialog.setWindowTitle("Comparar con " + code)
+        fit_dialog(dialog, 680, 460)
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         view = QPlainTextEdit()
+        view.setObjectName("MonoPreview")
         view.setReadOnly(True)
         view.setPlainText(
             "\n".join(
@@ -318,7 +341,7 @@ class ImportDialog(QDialog):
                 ]
             )
         )
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         clear = QCheckBox("Borrar explícitamente la resolución existente")
         allow_clear = bool(
             old["resolucion"]
@@ -328,7 +351,9 @@ class ImportDialog(QDialog):
         if allow_clear:
             layout.addWidget(clear)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Autorizar combinación")
+        ok_btn = buttons.button(QDialogButtonBox.Ok)
+        ok_btn.setText("Autorizar combinación")
+        ok_btn.setObjectName("Primary")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -351,6 +376,8 @@ class ImportDialog(QDialog):
         progress = QProgressDialog(
             "Importando carpetas…", "Cancelar entre casos", 0, len(rows), self
         )
+        progress.setWindowTitle("Importación histórica")
+        progress.setMinimumWidth(380)
         progress.setWindowModality(Qt.ApplicationModal)
         progress.canceled.connect(cancel.set)
         worker = BatchWorker(
@@ -386,7 +413,10 @@ class ImportDialog(QDialog):
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Lote {batch}")
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         text = QPlainTextEdit()
+        text.setObjectName("MonoPreview")
         text.setReadOnly(True)
         text.setPlainText(
             "\n".join(
@@ -394,7 +424,7 @@ class ImportDialog(QDialog):
                 for r in entries
             )
         )
-        layout.addWidget(text)
+        layout.addWidget(text, 1)
 
         def retry():
             dialog.accept()
@@ -426,8 +456,14 @@ class ImportDialog(QDialog):
                 perform(self, self.service.undo, batch)
                 self.report(batch)
 
-        button(layout, "Volver a revisar fallidos", retry)
-        button(layout, "Previsualizar reversión", lambda: self.invoke(undo))
-        button(layout, "Cerrar", dialog.accept)
-        dialog.resize(680, 380)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        button(bar, "Volver a revisar fallidos", retry)
+        undo_btn = button(bar, "Previsualizar reversión", lambda: self.invoke(undo))
+        undo_btn.setObjectName("Danger")
+        bar.addStretch()
+        close_btn = button(bar, "Cerrar", dialog.accept)
+        close_btn.setObjectName("Primary")
+        layout.addLayout(bar)
+        fit_dialog(dialog, 700, 420)
         dialog.exec()

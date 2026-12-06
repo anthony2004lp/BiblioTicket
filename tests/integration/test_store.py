@@ -29,7 +29,7 @@ def test_reopen_lock_wal_and_backup(tmp_path):
         assert not list(tmp_path.glob("*.zip"))
         with zipfile.ZipFile(backup(store, tmp_path)) as z:
             manifest = json.loads(z.read("manifest.json"))
-            assert manifest["schema"] == "0005"
+            assert manifest["schema"] == "0006"
             for name, digest in manifest["sha256"].items():
                 assert hashlib.sha256(z.read(name)).hexdigest() == digest
             assert z.read("tickets/demo.txt") == evidence.read_bytes()
@@ -85,7 +85,7 @@ def test_upgrade_keeps_preferences(tmp_path):
             )
             assert (
                 c.exec_driver_sql("select version_num from alembic_version").scalar()
-                == "0005"
+                == "0006"
             )
     finally:
         store.close()

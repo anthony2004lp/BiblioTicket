@@ -52,10 +52,18 @@ class Ollama:
                 return json.loads(response.read().decode())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
+            if payload and exc.code == 404 and "model" in detail.lower():
+                raise AIUnavailable(
+                    f"Ollama no encuentra el modelo {payload.get('model')}."
+                ) from exc
             raise AIUnavailable(
                 f"Ollama respondió con error {exc.code}. {detail}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, OSError) as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise AIUnavailable(
+                    f"Ollama superó el tiempo de espera de {self.timeout} segundos."
+                ) from exc
             raise AIUnavailable(
                 "No se pudo conectar con Ollama en "
                 f"{self.endpoint}. Compruebe que el servicio esté iniciado."
@@ -81,7 +89,9 @@ class Ollama:
             raise AIUnavailable("Configure un modelo de IA en Configuración.")
         payload = {
             "model": self.model,
-            "prompt": prompt,
+            "prompt": prompt + "\n/no_think"
+            if self.model.split(":")[0] == "qwen3"
+            else prompt,
             "system": system,
             "stream": False,
             "think": False,
@@ -95,6 +105,10 @@ class Ollama:
             payload["format"] = schema
         data = self.request("/api/generate", payload)
         answer = (data.get("response") or "").strip()
+        if "</think>" in answer:
+            answer = answer.partition("</think>")[2].strip()
+        elif answer.startswith("<think>"):
+            answer = ""
         if not answer:
             raise AIUnavailable("El modelo devolvió una respuesta vacía.")
         return answer
@@ -124,11 +138,14 @@ class Ollama:
             if (
                 not isinstance(answer, str)
                 or not isinstance(sources, list)
-                or not sources
                 or not set(sources) <= set(codes)
             ):
-                return ""
-        except (KeyError, TypeError, ValueError):
+                raise ValueError()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AIUnavailable(
+                "Qwen devolvió una respuesta con formato de fuentes inválido."
+            ) from exc
+        if not sources:
             return ""
         return (
             answer + "\n\n" + " ".join(f"[{code}]" for code in dict.fromkeys(sources))

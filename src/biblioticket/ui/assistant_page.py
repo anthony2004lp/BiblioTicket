@@ -33,7 +33,7 @@ class AIWorker(QThread):
             self.done.emit(self.operation(lambda: self.isInterruptionRequested()))
         except InterruptedError:
             self.failed.emit("Operación cancelada.")
-        except AIUnavailable as exc:
+        except (AIUnavailable, ValueError) as exc:
             self.failed.emit(str(exc))
         except Exception as exc:  # noqa: BLE001 - informar al usuario sin traza
             self.failed.emit(
@@ -68,7 +68,7 @@ class AssistantPage(QWidget):
 
         self.query = QPlainTextEdit()
         self.query.setPlaceholderText(
-            "Describa la consulta. Se usarán solo fuentes validadas de la biblioteca."
+            "Escriba una pregunta general o consulte un ticket por tema o código."
         )
         self.query.setFixedHeight(110)
         layout.addWidget(self.query)
@@ -108,6 +108,7 @@ class AssistantPage(QWidget):
         selected = self.ticket.currentData()
         self.ticket.clear()
         self.ticket.addItem("Sin ticket (consulta libre)", None)
+        self.ticket.addItem("Pregunta general (solo Qwen)", "general")
         for row in self.store.search.rows(
             "SELECT id,codigo,asunto,nombre FROM tickets WHERE eliminado_en IS NULL ORDER BY actualizado_en DESC"
         ):
@@ -156,13 +157,15 @@ class AssistantPage(QWidget):
             return
         ticket = None
         key = self.ticket.currentData()
-        if key:
+        if key and key != "general":
             rows = self.store.tickets.rows("tickets", id=key)
             ticket = rows[0] if rows else None
         self.start(
-            lambda cancel: self.store.assistant.ask(query, ticket, cancel),
+            lambda cancel: self.store.assistant.ask(
+                query, ticket, cancel, general_only=key == "general"
+            ),
             self.show_result,
-            "Consultando fuentes validadas…",
+            "Preparando respuesta…",
         )
 
     def history(self):
@@ -172,7 +175,11 @@ class AssistantPage(QWidget):
     def suggest(self):
         query = self.query.toPlainText().strip()
         key = self.ticket.currentData()
-        rows = self.store.tickets.rows("tickets", id=key) if key else []
+        rows = (
+            self.store.tickets.rows("tickets", id=key)
+            if key and key != "general"
+            else []
+        )
         if not query and not rows:
             self.notify("Seleccione un ticket o escriba la solicitud.")
             return
@@ -230,7 +237,7 @@ class AssistantPage(QWidget):
             self.notify("Operación cancelada.")
 
     def finished(self, _=None):
-        self.ask_button.setEnabled(getattr(self, "available", True))
+        self.ask_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
 
     def failed(self, message):
@@ -267,13 +274,11 @@ class AssistantPage(QWidget):
                 Qt.UserRole, (document["fuente_tipo"], document["fuente_id"])
             )
         if result["insufficient"]:
-            self.notify(
-                "Sin antecedentes validados suficientes. No se inventaron citas."
-            )
+            self.notify("Sin fuentes suficientes para responder.")
+        elif result["sources"]:
+            self.notify(f"Fuentes citadas: {len(result['sources'])}.")
         else:
-            self.notify(
-                f"Respuesta generada con {len(result['sources'])} fuente(s) validadas."
-            )
+            self.notify("Respuesta general de Qwen.")
 
     def open_source(self, item):
         kind, key = item.data(Qt.UserRole)

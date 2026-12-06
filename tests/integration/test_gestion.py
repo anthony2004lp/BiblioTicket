@@ -164,8 +164,10 @@ class FakeClient:
     def generate(self, prompt, system="", temperature=0.2, context=4096):
         if self.fail:
             raise AIUnavailable("sin servicio")
-        assert "CONTEXTO" in prompt and "FUENTE" in prompt
-        return "Pasos sugeridos [#500]."
+        if prompt.startswith("CONTEXTO:"):
+            assert "FUENTE" in prompt
+            return "Pasos sugeridos [#500]."
+        return "Respuesta general."
 
     def embed(self, value):
         if self.fail:
@@ -181,12 +183,15 @@ def test_assistant_retrieval_grounding_and_fallback(store, monkeypatch):
     result = assistant.ask("No puedo entrar al ERP")
     assert result["sources"][0]["codigo"] == "#500"
     assert "[#500]" in result["answer"]
-    assert assistant.ask("tema sin antecedentes")["insufficient"] is True
+    general = assistant.ask("¿Qué es BiblioTicket?", general_only=True)
+    assert general["sources"] == [] and general["answer"]
+    assert assistant.ask("tema sin antecedentes")["insufficient"] is False
     assistant.index()
     assert assistant.retrieve("desbloqueó")[0]["codigo"] == "#500"
     monkeypatch.setattr(assistant, "client", lambda: FakeClient(fail=True))
     assert assistant.status()[0] is False
-    assert assistant.semantic("consulta") == []
+    with pytest.raises(AIUnavailable, match="sin servicio"):
+        assistant.semantic("consulta")
     with pytest.raises(AIUnavailable):
         assistant.ask("No puedo entrar al ERP")
 

@@ -52,9 +52,15 @@ class Assistant:
 
     def status(self):
         try:
-            models = self.client().models()
-            if self.settings()["model"] not in models:
-                return False, "El modelo generativo configurado no está instalado."
+            client = self.client()
+            models = client.models()
+            if client.model not in models:
+                return False, f"Falta el modelo generativo {client.model} en Ollama."
+            if client.embed_model and client.embed_model not in models:
+                return (
+                    True,
+                    f"Generación disponible. Falta el modelo de embeddings {client.embed_model}.",
+                )
             return True, "IA disponible · " + (", ".join(models) or "sin modelos")
         except (AIUnavailable, ValueError) as exc:
             return False, str(exc)
@@ -153,10 +159,7 @@ class Assistant:
         stored = self.vectors(client.embed_model)
         if not stored:
             return []
-        try:
-            target = client.embed(sanitize(query)[:4000])
-        except AIUnavailable:
-            return []
+        target = client.embed(sanitize(query)[:4000])
         norm = math.sqrt(sum(v * v for v in target)) or 1.0
         scores = {}
         for document_id, _fragment, vector in stored:
@@ -315,31 +318,138 @@ Alta o Urgente) y duplicados (lista de códigos candidatos).""",
             f"\nPrioridad: {priority}\nPosibles duplicados: {', '.join(duplicates) or 'Ninguno'}"
         )
 
-    def ask(self, query, ticket=None, cancel=lambda: False):
+    def ticket_source(self, row):
+        category = self.knowledge.category_names(row)
+        return {
+            "fuente_tipo": "ticket",
+            "fuente_id": row["id"],
+            "codigo": row["codigo"],
+            "titulo": row["asunto"] or row["codigo"],
+            "categoria": category,
+            "version_fuente": row["version"],
+            "texto": f"Estado registrado: {row['estado']}. Fuente: ficha del ticket.\n"
+            + self.knowledge.document_text(row, category),
+        }
+
+    def current_source(self, doc):
+        if "id" in doc:
+            current = self.document(doc["id"])
+            return bool(
+                current
+                and all(
+                    current[k] == doc[k] for k in ("codigo", "hash", "version_fuente")
+                )
+            )
+        row = self.knowledge.ticket(doc["fuente_id"])
+        return bool(
+            row
+            and not row["eliminado_en"]
+            and row["codigo"] == doc["codigo"]
+            and row["version"] == doc["version_fuente"]
+        )
+
+    def general(self, query, cancel):
+        if cancel():
+            raise InterruptedError("Consulta cancelada.")
+        answer = self.client().generate(
+            sanitize(query),
+            "Responde en español a la pregunta general. No atribuyas "
+            "información a tickets ni inventes antecedentes de BiblioTicket.",
+            context=self.settings()["context"],
+        )
+        if cancel():
+            raise InterruptedError("Consulta cancelada.")
+        return {"answer": answer, "sources": [], "insufficient": False}
+
+    def ask(self, query, ticket=None, cancel=lambda: False, *, general_only=False):
         query = (query or "").strip()
         if not query:
             raise ValueError("Escriba una consulta.")
         if cancel():
             raise InterruptedError("Consulta cancelada.")
-        retrieval_query = query + (" " + (ticket["asunto"] or "") if ticket else "")
-        documents = self.retrieve(retrieval_query)
-        if not documents and ticket:
-            documents = self.retrieve(ticket["solicitud"] or query)
+        if general_only:
+            return self.general(query, cancel)
+        codes = re.findall(r"(?:#|\bticket\s+)(\d+)\b", query, re.IGNORECASE)
+        historical = bool(
+            ticket
+            or codes
+            or re.search(
+                r"\b(tickets?|antecedentes?|hist[oó]ric[oa]s?|casos? registrados?|incidencias? registradas?)\b",
+                query,
+                re.IGNORECASE,
+            )
+        )
+        if codes or ticket:
+            documents = []
+            requested = list(dict.fromkeys("#" + n for n in codes)) or [
+                ticket["codigo"]
+            ]
+            for code in requested:
+                rows = self.store.tickets.rows("tickets", codigo=code)
+                if rows and not rows[0]["eliminado_en"]:
+                    documents.append(self.ticket_source(rows[0]))
+        else:
+            documents = self.retrieve(query)
+            if not historical and not documents:
+                documents = [
+                    self.ticket_source(row)
+                    for row in self.search.tickets(query, limit=5)
+                ]
+            if historical:
+                words = [
+                    w
+                    for w in re.findall(r"\w{3,}", query.casefold())
+                    if w
+                    not in {
+                        "tickets",
+                        "ticket",
+                        "sobre",
+                        "los",
+                        "las",
+                        "del",
+                        "con",
+                        "para",
+                        "por",
+                        "que",
+                        "qué",
+                        "hay",
+                        "mis",
+                        "busca",
+                        "buscar",
+                        "casos",
+                        "caso",
+                        "antecedentes",
+                        "relacionados",
+                        "históricos",
+                        "registrados",
+                    }
+                ]
+                matches = {}
+                for word in dict.fromkeys(words[:16]):
+                    for row in self.search.tickets(word, limit=10):
+                        count, _ = matches.get(row["id"], (0, None))
+                        matches[row["id"]] = (count + 1, row)
+                known = {d["codigo"] for d in documents}
+                for _, row in sorted(
+                    matches.values(), key=lambda pair: pair[0], reverse=True
+                ):
+                    if row["codigo"] not in known and len(documents) < 5:
+                        documents.append(self.ticket_source(row))
         if not documents:
+            if not historical:
+                return self.general(query, cancel)
             return {
-                "answer": (
-                    "No hay antecedentes validados suficientes en la biblioteca. "
-                    "Puede buscar en tickets pendientes o validar una resolución "
-                    "antes de volver a consultar."
-                ),
+                "answer": "No se encontraron registros relevantes para esta consulta.",
                 "sources": [],
                 "insufficient": True,
             }
-        context = self.context(documents, ticket)
+        context = self.context(documents)
         prompt = (
             f"CONTEXTO:\n{context}\n\n"
             f"CONSULTA DEL USUARIO:\n{sanitize(query)}\n\n"
-            "Responde usando solo el contexto cuando exista evidencia. "
+            "Responde solo con evidencia relevante. Distingue lo registrado en una ficha "
+            "de una solución validada para reutilizar. Si las fuentes no responden a "
+            "la consulta, devuelve fuentes vacías. "
             "Incluye los códigos de las fuentes utilizadas."
         )
         if cancel():
@@ -358,19 +468,15 @@ Alta o Urgente) y duplicados (lista de códigos candidatos).""",
             raise InterruptedError("Consulta cancelada.")
         cited = set(re.findall(r"#\d+|PROC-\d+", answer))
         allowed = {d["codigo"] for d in documents}
+        if not answer and not historical:
+            return self.general(query, cancel)
         if (
             not cited
             or not cited <= allowed
-            or any(
-                (current := self.document(d["id"])) is None
-                or current["codigo"] != d["codigo"]
-                or current["hash"] != d["hash"]
-                or current["version_fuente"] != d["version_fuente"]
-                for d in documents
-            )
+            or any(not self.current_source(d) for d in documents)
         ):
             return {
-                "answer": "Respuesta sin referencias verificables. Revise la biblioteca.",
+                "answer": "Los registros encontrados no aportaron una respuesta con fuentes verificables.",
                 "sources": [],
                 "insufficient": True,
             }

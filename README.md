@@ -13,12 +13,13 @@ SQLite es la fuente de verdad. La interfaz usa PySide6. La IA se conecta únicam
 - Biblioteca con validación humana, procedimientos, plantillas, favoritos y casos similares.
 - Asistente IA local bajo demanda, con recuperación híbrida, fuentes citadas, cancelación y fallback textual.
 - Reportes Excel con criterios y celdas seguras, recordatorios locales, backup automático/manual y restauración.
+- Administración de catálogos con uso por ticket, corrección, habilitación y borrado seguro.
 - Temas claro/oscuro, atajos y ejecutable PyInstaller para Windows.
 
 ## Requisitos
 
 - Entorno objetivo de la construcción: Windows 11 de 64 bits. La validación en un equipo limpio queda pendiente.
-- Python 3.12–3.14 para desarrollo.
+- Python 3.12–3.15 para desarrollo.
 - Espacio local y permisos de escritura en la carpeta del almacén.
 - Ollama es opcional. Sin él, todo el resto de la aplicación sigue operativo.
 
@@ -40,6 +41,22 @@ uv pip install -r requirements-dev.lock --python .venv\Scripts\python.exe -e .
 .\.venv\Scripts\python.exe -m biblioticket
 ```
 
+### Rutas largas en Windows
+
+PySide6 instala archivos QML cuya ruta supera los 260 caracteres cuando el proyecto vive en una carpeta profunda (por ejemplo, dentro de OneDrive). Si `pip install` falla con `No such file or directory` y el aviso de `enable-long-paths`, hay dos salidas:
+
+1. Habilitar rutas largas en Windows (requiere administrador) y reinstalar:
+   ```powershell
+   Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' LongPathsEnabled 1
+   ```
+2. Sin permisos de administrador, crear el entorno en una ruta corta y enlazarlo al proyecto:
+   ```powershell
+   py -m venv C:\BiblioTicket-venv
+   C:\BiblioTicket-venv\Scripts\python.exe -m pip install -c requirements-dev.lock -e ".[dev]"
+   cmd /c mklink /J .venv C:\BiblioTicket-venv
+   ```
+   El comando de inicio sigue siendo `.\.venv\Scripts\python.exe -m biblioticket`.
+
 El primer inicio muestra una bienvenida y pide una carpeta local vacía o un almacén existente. La ruta y el tema se guardan en `%LOCALAPPDATA%\BiblioTicket\preferencias.ini`. Para elegir otro almacén:
 
 ```powershell
@@ -48,14 +65,15 @@ El primer inicio muestra una bienvenida y pide una carpeta local vacía o un alm
 
 ## Uso rápido
 
-1. **Inicio**: revise KPIs, actividad reciente y recordatorios vencidos.
-2. **Tickets**: cree, filtre, ordene, abra el detalle, adjunte evidencias (DOCX, XLSX, PNG, JPG o WEBP) o envíe a papelera.
-3. **Importar**: escanee carpetas históricas, revise la previsualización y confirme el lote.
-4. **Biblioteca**: valide resoluciones reutilizables, cree procedimientos y plantillas.
+1. **Inicio**: atienda los casos por revisar, urgentes y recordatorios vencidos. Abra un indicador para ver los tickets de su periodo en la lista filtrada. El desglose de estados y categorías aparece debajo de la actividad reciente.
+2. **Tickets**: cree, filtre, ordene, abra el detalle con Enter o doble clic y adjunte evidencias (DOCX, XLSX, PNG, JPG o WEBP). Use **Más filtros** para criterios adicionales y **Vistas** para acceder a **Por revisar**, **Urgentes abiertos** y **Sin evidencia**, o guardar sus propios filtros y orden. Dentro de Tickets, la búsqueda superior conserva los filtros activos. Desde otra sección, abre una búsqueda nueva. Encontrará la papelera y otras operaciones en **Más acciones** después de seleccionar un ticket.
+3. **Importar**: escanee carpetas históricas y revise los casos seleccionados. En la confirmación, indique cuáles están resueltos y consulte qué casos quedarán por revisar o podrán entrar en la biblioteca. Revise el contenido antes de activar la autorización para la biblioteca. Puede importar casos resueltos sin incorporarlos al asistente. Las combinaciones con tickets existentes se validan desde el ticket ya importado.
+4. **Biblioteca**: valide resoluciones reutilizables, cree procedimientos y plantillas. En el editor de tickets, **Usar plantilla** permite previsualizar el texto y aplicarlo a Solicitud, Diagnóstico o Resolución. Confirme el reemplazo si el campo ya contiene texto y use **Guardar** para registrar el cambio.
 5. **Asistente IA**: formule una consulta; se usan solo fuentes validadas y se muestran sus códigos.
 6. **Recordatorios**: añada avisos locales vinculados a un ticket.
-7. **Reportes**: exporte Excel con los filtros aplicados.
-8. **Configuración**: ajuste tema, límite de imagen, IA, respaldos y diagnóstico.
+7. **Reportes**: consulte la vista previa y exporte Excel. **Exportar vista** desde Tickets lleva los filtros y el orden a Reportes y exporta todas las páginas de resultados. Use **Usar filtros de Reportes** para volver a los criterios de esa sección.
+8. **Administración**: corrija, habilite, deshabilite o elimine categorías, solicitantes, etiquetas, plantillas y procedimientos. Cada registro muestra cuántos tickets lo usan; si está en uso, el sistema impide el borrado y propone deshabilitarlo para conservar el historial. El botón **Catálogos** de Tickets abre esta sección en la pestaña de categorías.
+9. **Configuración**: ajuste tema, límite de imagen, IA, respaldos y diagnóstico.
 
 Atajos: `Ctrl+N` nuevo ticket, `Ctrl+F` búsqueda global, `Ctrl+Shift+I` importar, `Ctrl+S` guardar en formularios.
 
@@ -88,7 +106,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
-La suite actual reúne 46 pruebas, incluidas las regresiones de evidencias, filtros responsivos y migración 0006. Consulte `docs/PLAN_PRUEBAS.md` para el detalle.
+La suite cubre evidencias, filtros responsivos, la migración 0006 y la aprobación independiente de fuentes al importar.
 
 ## Empaquetado
 

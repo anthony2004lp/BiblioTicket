@@ -8,7 +8,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import MetaData, select
+from sqlalchemy import MetaData, func, select
+from sqlalchemy.exc import IntegrityError
 
 from biblioticket.domain.ticket import (
     FIELDS,
@@ -100,6 +101,110 @@ class Tickets:
                     (ticket_id,),
                 )
         self.recover()
+
+    @serialized
+    def delete_category(self, level, key):
+        """Elimina una categoría solo cuando nada la referencia.
+
+        Los tickets conservan su clasificación histórica: si la categoría está
+        en uso, la salida correcta es deshabilitarla.
+        """
+        if level not in LEVELS:
+            raise ValueError("Nivel de categoría desconocido.")
+        table = self.tables["categorias_" + level]
+        field = {"principales": "principal"}.get(level, level)
+        with self.store.engine.begin() as c:
+            if not c.scalar(select(table.c.id).filter_by(id=key)):
+                raise ValueError("La categoría ya no existe.")
+            index = LEVELS.index(level)
+            if index < len(LEVELS) - 1:
+                child = self.tables["categorias_" + LEVELS[index + 1]]
+                children = c.scalar(
+                    select(func.count()).select_from(child).where(child.c.padre == key)
+                )
+                if children:
+                    raise ValueError(
+                        f"La categoría tiene {children} subcategoría(s). "
+                        "Elimínelas o deshabilítela."
+                    )
+            used = c.scalar(
+                select(func.count())
+                .select_from(self.t)
+                .where(self.t.c[field] == key)
+            )
+            if used:
+                raise ValueError(
+                    f"{used} ticket(s) usan esta categoría. "
+                    "Deshabilítela para conservar el historial."
+                )
+            c.execute(table.delete().where(table.c.id == key))
+
+    @serialized
+    def set_person_active(self, key, active):
+        with self.store.engine.begin() as c:
+            result = c.execute(
+                self.people.update()
+                .where(self.people.c.id == key)
+                .values(activo=int(bool(active)), actualizado_en=now())
+            )
+            if result.rowcount != 1:
+                raise ValueError("Solicitante no disponible.")
+
+    @serialized
+    def delete_person(self, key):
+        with self.store.engine.begin() as c:
+            if not c.scalar(select(self.people.c.id).filter_by(id=key)):
+                raise ValueError("El solicitante ya no existe.")
+            used = c.scalar(
+                select(func.count())
+                .select_from(self.t)
+                .where(self.t.c.solicitante_id == key)
+            )
+            if used:
+                raise ValueError(
+                    f"{used} ticket(s) usan este solicitante. "
+                    "Deshabilítelo para conservar el historial."
+                )
+            c.execute(self.people.delete().where(self.people.c.id == key))
+
+    @serialized
+    def rename_tag(self, key, name):
+        table = self.tables["etiquetas"]
+        name = name.strip()
+        if not name:
+            raise ValueError("Escriba un nombre.")
+        values = {
+            "nombre": name,
+            "normalizado": unicodedata.normalize("NFKC", name).casefold(),
+        }
+        with self.store.engine.begin() as c:
+            try:
+                result = c.execute(
+                    table.update().where(table.c.id == key).values(**values)
+                )
+            except IntegrityError as exc:
+                raise ValueError("Ya existe una etiqueta con ese nombre.") from exc
+            if result.rowcount != 1:
+                raise ValueError("La etiqueta ya no existe.")
+
+    @serialized
+    def delete_tag(self, key):
+        table = self.tables["etiquetas"]
+        links = self.tables["ticket_etiquetas"]
+        with self.store.engine.begin() as c:
+            if not c.scalar(select(table.c.id).filter_by(id=key)):
+                raise ValueError("La etiqueta ya no existe.")
+            used = c.scalar(
+                select(func.count())
+                .select_from(links)
+                .where(links.c.etiqueta_id == key)
+            )
+            if used:
+                raise ValueError(
+                    f"{used} ticket(s) usan esta etiqueta. "
+                    "Quítela de esos tickets antes de eliminarla."
+                )
+            c.execute(table.delete().where(table.c.id == key))
 
     def audit(self, c, key, action, detail):
         c.execute(

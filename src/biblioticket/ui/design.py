@@ -430,6 +430,10 @@ def nav_icon(route, color, size=18):
         painter.drawRoundedRect(QRectF(4.0, 9.5, 2.4, 5.5), 0.8, 0.8)
         painter.drawRoundedRect(QRectF(7.8, 6.0, 2.4, 9.0), 0.8, 0.8)
         painter.drawRoundedRect(QRectF(11.6, 3.2, 2.4, 11.8), 0.8, 0.8)
+    elif route == "Administración":
+        for y, x in ((5.0, 6.2), (9.0, 12.0), (13.0, 8.0)):
+            painter.drawLine(QPointF(2.8, y), QPointF(15.2, y))
+            painter.drawEllipse(QPointF(x, y), 1.9, 1.9)
     elif route == "Configuración":
         painter.drawEllipse(QPointF(s / 2, s / 2), 2.5, 2.5)
         painter.drawEllipse(QPointF(s / 2, s / 2), 5.6, 5.6)

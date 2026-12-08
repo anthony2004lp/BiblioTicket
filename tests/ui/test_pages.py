@@ -407,3 +407,28 @@ def test_ticket_actions_from_table(qtbot, tmp_path, monkeypatch):
     finally:
         qtbot.waitUntil(lambda: window.close())
         store.close()
+
+
+def test_admin_page_manages_catalogs(qtbot, tmp_path):
+    store = Store(tmp_path / "admin")
+    make(store, "#300")
+    window = Window(
+        store, QSettings(str(tmp_path / "admin.ini"), QSettings.IniFormat)
+    )
+    qtbot.addWidget(window)
+    try:
+        admin = window.admin
+        assert admin.tabs.count() == 4
+        assert admin.category_tree.topLevelItemCount() == 3
+        assert admin.people_table.rowCount() == 1
+        assert admin.tags_table.rowCount() == 2
+
+        admin.show_tab("Solicitantes")
+        assert admin.tabs.currentIndex() == 1
+
+        window.show_admin("Etiquetas")
+        assert window.sidebar.currentRow() == PAGES.index("Administración")
+        assert admin.tabs.currentIndex() == 2
+    finally:
+        window.close()
+        store.close()

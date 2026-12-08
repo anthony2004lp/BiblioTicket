@@ -352,6 +352,15 @@ class Knowledge:
                 ).lastrowid
         return key
 
+    @serialized
+    def delete_template(self, key):
+        with self.store.engine.begin() as c:
+            result = c.execute(
+                self.template_table.delete().where(self.template_table.c.id == key)
+            )
+            if result.rowcount != 1:
+                raise ValueError("Plantilla no disponible.")
+
     def templates(self, active_only=True):
         query = select(self.template_table)
         if active_only:

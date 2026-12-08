@@ -31,6 +31,7 @@ from biblioticket.infrastructure.backups import (
     registered_paths,
 )
 
+from .admin import AdminPage
 from .assistant_page import AssistantPage
 from .dashboard import DashboardPage
 from .design import (
@@ -56,6 +57,7 @@ PAGES = (
     "Asistente IA",
     "Recordatorios",
     "Reportes",
+    "Administración",
     "Configuración",
 )
 
@@ -297,6 +299,7 @@ class Window(QMainWindow):
         self.assistant_page = AssistantPage(store, self)
         self.reminders = RemindersPage(store, self)
         self.reports = ReportsPage(store, self)
+        self.admin = AdminPage(store, self)
         self.settings = SettingsPage(store, self)
         self.pages = (
             self.dashboard,
@@ -306,6 +309,7 @@ class Window(QMainWindow):
             self.assistant_page,
             self.reminders,
             self.reports,
+            self.admin,
             self.settings,
         )
         for page in self.pages:
@@ -443,6 +447,11 @@ class Window(QMainWindow):
     def show_tickets(self, filters):
         self.tickets.apply_filters(filters, refresh=self.sidebar.currentRow() == 1)
         self.sidebar.setCurrentRow(1)
+
+    def show_admin(self, tab=None):
+        self.sidebar.setCurrentRow(PAGES.index("Administración"))
+        if tab:
+            self.admin.show_tab(tab)
 
     def show_ticket_report(self, filters):
         index = PAGES.index("Reportes")

@@ -115,7 +115,7 @@ class TicketPage(QWidget):
         self.primary.setObjectName("Primary")
         self.primary.clicked.connect(lambda: self.action(self.new))
         top.addWidget(self.primary)
-        catalogs_btn = button(top, "Catálogos", lambda: self.action(self.catalogs))
+        catalogs_btn = button(top, "Catálogos", self.catalogs)
         catalogs_btn.setObjectName("Secondary")
         layout.addLayout(top)
 
@@ -732,9 +732,7 @@ class TicketPage(QWidget):
         return rows[0]
 
     def catalogs(self):
-        from .tickets import edit_catalogs
-
-        edit_catalogs(self, self.store.tickets)
+        self.main_window.show_admin("Categorías")
 
     def toggle_favorite(self):
         ticket = self.current()

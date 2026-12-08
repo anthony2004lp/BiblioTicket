@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
-from biblioticket.application.imports import Imports
+from biblioticket.application.imports import RESOLUTIONS, Imports
 from biblioticket.application.store import DB, Store
 from biblioticket.infrastructure.backups import backup
 from biblioticket.infrastructure.historical import parse
@@ -251,7 +251,7 @@ def test_resolution_and_completion(store, tmp_path):
     assert (
         t["estado"] == "Resuelto"
         and not t["fecha_resolucion"]
-        and t["revision_pendiente"]
+        and not t["revision_pendiente"]
     )
     store.tickets.save({**t, "fecha_registro": "2024-01-25"}, t["id"])
     t = store.tickets.rows("tickets")[0]
@@ -285,4 +285,91 @@ def test_ambiguous_content_and_permission(store, tmp_path):
     row.distinct = True
     imp.run([row])
     assert len(store.tickets.rows("tickets")) == 2
+
+
+RESOLVED = (
+    "NOMBRE: {nombre}\n"
+    "SOLICITUD: Caso sintético\n"
+    "RESOLUCION: Reinicio controlado del servicio\n"
+    "ESTADO: Resuelto\n"
+    "FECHA DE REGISTRO: 2024-01-05\n"
+    "CATEGORIA PRINCIPAL: Mesa de Ayuda\n"
+    "CATEGORIA TIPO: ERP EXACTUS\n"
+    "CATEGORIA SUBTIPO: Acceso"
+)
+
+
+def test_resolution_all_feeds_assistant_base(store, tmp_path):
+    imp = Imports(store)
+    rows = [
+        imp.scan(source(tmp_path, "#0200", RESOLVED.format(nombre="Persona uno"))),
+        imp.scan(source(tmp_path, "#0201", RESOLVED.format(nombre="Persona dos"))),
+    ]
+    incomplete = source(
+        tmp_path,
+        "#0202",
+        (
+            "NOMBRE: Sin resolución\n"
+            "SOLICITUD: Caso pendiente\n"
+            "ESTADO: Resuelto\n"
+            "CATEGORIA PRINCIPAL: Mesa de Ayuda\n"
+            "CATEGORIA TIPO: ERP EXACTUS\n"
+            "CATEGORIA SUBTIPO: Acceso"
+        ),
+    )
+    rows.append(imp.scan(incomplete))
+    codes, excluded = imp.apply_resolution(rows, RESOLUTIONS[0])
+    assert codes == {"#0200", "#0201"}
+    assert excluded == [("#0202", "Sin texto de resolución")]
+    assert rows[2].fields["estado"] == "Por confirmar" and not rows[2].confirmed
+    batch = imp.run(rows)
+    summary = imp.promote(batch, codes)
+    assert summary["added"] == ["#0200", "#0201"]
+    assert summary["skipped"] == []
+    resolved = store.tickets.rows("tickets", codigo="#0200")[0]
+    assert resolved["estado"] == "Resuelto" and resolved["conocimiento_validado"] == 1
+    assert [s["codigo"] for s in store.knowledge.sources("Reinicio controlado")] == [
+        "#0200",
+        "#0201",
+    ]
+    assert not store.tickets.rows("tickets", codigo="#0202")[0]["conocimiento_validado"]
+
+
+def test_resolution_some_uses_the_checklist(store, tmp_path):
+    imp = Imports(store)
+    rows = [
+        imp.scan(source(tmp_path, f"#03{i:02}", RESOLVED.format(nombre=f"Caso {i}")))
+        for i in range(3)
+    ]
+    codes, excluded = imp.apply_resolution(rows, RESOLUTIONS[1], {1})
+    assert codes == {"#0301"} and excluded == []
+    batch = imp.run(rows)
+    summary = imp.promote(batch, codes)
+    assert summary["added"] == ["#0301"] and summary["skipped"] == []
+    states = {t["codigo"]: t["estado"] for t in store.tickets.rows("tickets")}
+    assert states == {
+        "#0300": "Por confirmar",
+        "#0301": "Resuelto",
+        "#0302": "Por confirmar",
+    }
+    assert [s["codigo"] for s in store.knowledge.sources("Reinicio controlado")] == [
+        "#0301"
+    ]
+
+
+def test_resolution_none_keeps_cases_out_of_the_base(store, tmp_path):
+    imp = Imports(store)
+    row = imp.scan(source(tmp_path, "#0400", RESOLVED.format(nombre="Caso")))
+    assert row.fields["estado"] == "Resuelto"
+    codes, excluded = imp.apply_resolution([row], RESOLUTIONS[2])
+    assert codes == set() and excluded == []
+    assert row.fields["estado"] == "Por confirmar"
+    batch = imp.run([row])
+    summary = imp.promote(batch, codes)
+    assert summary == {"added": [], "skipped": []}
+    ticket = store.tickets.rows("tickets")[0]
+    assert ticket["estado"] == "Por confirmar" and not ticket["conocimiento_validado"]
+    assert store.knowledge.sources("Reinicio controlado") == []
+    with pytest.raises(ValueError):
+        imp.apply_resolution([row], "Todas")
 

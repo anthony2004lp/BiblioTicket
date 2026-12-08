@@ -2,18 +2,34 @@
 
 import json
 import re
-from datetime import date
 from uuid import uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from biblioticket.domain.ticket import FIELDS, LEVELS, PERSON, PRIORITIES, STATES
+from biblioticket.domain.dates import canonical
+from biblioticket.domain.ticket import (
+    FIELDS,
+    LEVELS,
+    PERSON,
+    PRIORITIES,
+    STATES,
+)
+from biblioticket.domain.ticket import (
+    needs_review as review_required,
+)
 from biblioticket.infrastructure.filesystem import checked
 from biblioticket.infrastructure.historical import IMAGES, norm, preview, safe_source
 from biblioticket.infrastructure.ticket_files import digest
 
 from .tickets import now, serialized
+
+# Declarar la resolución y aprobar una fuente de conocimiento son decisiones distintas.
+RESOLUTIONS = (
+    "Todas están resueltas",
+    "Solo algunas están resueltas",
+    "Ninguna está resuelta",
+)
 
 
 class Imports:
@@ -86,12 +102,11 @@ class Imports:
             row.warnings.append("Correo por revisar")
         for key in ("fecha_registro", "fecha_resolucion"):
             raw = row.fields.get(key)
-            if raw:
-                try:
-                    row.fields[key] = date.fromisoformat(raw).isoformat()
-                except ValueError:
-                    row.warnings.append(f"Revisar {key}: {raw}")
-                    row.fields[key] = ""
+            if not raw:
+                continue
+            row.fields[key] = canonical(raw) or ""
+            if not row.fields[key]:
+                row.warnings.append(f"Revisar {key}: {raw}")
         return row
 
     def last_event(self, c, key):
@@ -153,15 +168,131 @@ class Imports:
                 )
         return batch
 
+    @staticmethod
+    def code(fields):
+        value = str(fields.get("codigo", "")).strip().removeprefix("#")
+        return "#" + value if value else ""
+
+    @staticmethod
+    def valid_code(code):
+        return re.fullmatch(r"#[0-9]{1,120}", code) is not None
+
+    def existing_codes(self, codes):
+        column = self.s.t.c.codigo
+        with self.store.engine.connect() as connection:
+            return set(connection.scalars(select(column).where(column.in_(codes))))
+
+    def resolvable(self, row):
+        """Solo un caso con resolución y datos exigidos puede quedar Resuelto."""
+        fields = row.fields
+        return bool(
+            (fields.get("resolucion") or "").strip()
+            and (fields.get("nombre") or "").strip()
+            and (fields.get("solicitud") or "").strip()
+            and fields.get("subtipo")
+        )
+
+    @staticmethod
+    def needs_review(fields):
+        return review_required(fields)
+
+    def apply_resolution(self, rows, mode, chosen=()):
+        """Traduce la respuesta del lote: códigos resueltos y casos excluidos."""
+        if mode not in RESOLUTIONS:
+            raise ValueError("Indique cómo están los casos respecto a su resolución.")
+        picked = set(chosen)
+        codes = set()
+        excluded = []
+        for index, row in enumerate(rows):
+            resolvable = self.resolvable(row)
+            if mode == RESOLUTIONS[0]:
+                resolved = resolvable
+            elif mode == RESOLUTIONS[1]:
+                resolved = index in picked and resolvable
+            else:
+                resolved = False
+            code = self.code(row.fields)
+            if resolved:
+                row.fields["estado"] = "Resuelto"
+                row.confirmed = True
+                if code:
+                    codes.add(code)
+                continue
+            row.confirmed = False
+            if row.fields.get("estado") == "Resuelto":
+                row.fields["estado"] = "Por confirmar"
+            if mode == RESOLUTIONS[2] or (
+                mode == RESOLUTIONS[1] and index not in picked
+            ):
+                continue
+            if not (row.fields.get("resolucion") or "").strip():
+                reason = "Sin texto de resolución"
+            elif not resolvable:
+                reason = "Clasificación incompleta"
+            else:
+                continue
+            row.warnings.append(f"{reason}: queda para revisión, fuera de la base.")
+            if code:
+                excluded.append((code, reason))
+        return codes, excluded
+
+    def promote(self, batch, codes=None, *, approved_sources=None):
+        """Añade a la biblioteca los casos resueltos y completos del lote importado."""
+        added, skipped = [], []
+        with self.store.engine.connect() as c:
+            items = list(
+                c.execute(select(self.items).filter_by(lote_id=batch)).mappings()
+            )
+        for item in items:
+            code = item["codigo"] or ""
+            if codes is not None and code not in codes:
+                continue
+            if approved_sources is not None and (
+                (item["origen"], code) not in approved_sources
+                or item["resultado"] == "Combinado"
+            ):
+                continue
+            if item["resultado"] not in ("Alta", "Combinado", "Pendiente"):
+                skipped.append((code, f"{item['resultado']} en este lote"))
+                continue
+            if not item["ticket_id"]:
+                skipped.append((code, "Sin ticket asociado"))
+                continue
+            reason = self.blocked(item["ticket_id"])
+            if reason:
+                skipped.append((code, reason))
+                continue
+            try:
+                self.store.knowledge.validate(item["ticket_id"])
+            except ValueError as exc:
+                skipped.append((code, str(exc)))
+            else:
+                added.append(code)
+        return {"added": added, "skipped": skipped}
+
+    def blocked(self, key):
+        """Motivo legible por el que un ticket importado no entra a la base."""
+        ticket = self.store.knowledge.ticket(key)
+        if not ticket:
+            return "Ticket inexistente"
+        if ticket["eliminado_en"]:
+            return "Ticket eliminado"
+        if not (ticket["resolucion"] or "").strip():
+            return "Sin texto de resolución"
+        if ticket["estado"] != "Resuelto":
+            return "Sin estado Resuelto"
+        if ticket["revision_pendiente"]:
+            return "Faltan datos por revisar"
+        return ""
+
     @serialized
     def apply(self, row, item):
         if row.errors:
             raise ValueError("; ".join(row.errors))
         root = safe_source(row.folder, self.store.root)
-        code = str(row.fields.get("codigo", "")).strip().removeprefix("#")
-        if not re.fullmatch(r"[0-9]{1,120}", code):
+        code = self.code(row.fields)
+        if not self.valid_code(code):
             raise ValueError("Corrija el código antes de importar.")
-        code = "#" + code
         t = self.s.t
         with self.store.engine.begin() as c:
             old = c.execute(select(t).filter_by(codigo=code)).mappings().one_or_none()
@@ -232,31 +363,13 @@ class Imports:
                 raise ValueError(
                     "Realice este cambio de estado desde Editar ticket con su motivo."
                 )
-            v["fecha_registro"] = (
-                date.fromisoformat(v["fecha_registro"]).isoformat()
-                if v["fecha_registro"]
-                else None
-            )
-            resolution = row.fields.get("fecha_resolucion") or (
-                old and old["fecha_resolucion"]
-            )
+            registro = canonical(v["fecha_registro"])
+            v["fecha_registro"] = registro or None
+            resolution = canonical(row.fields.get("fecha_resolucion"))
+            if not resolution and old:
+                resolution = old["fecha_resolucion"]
             v["fecha_resolucion"] = resolution if v["estado"] == "Resuelto" else None
-            if resolution and row.fields.get("fecha_resolucion"):
-                v["fecha_resolucion"] = (
-                    date.fromisoformat(resolution).isoformat()
-                    if v["estado"] == "Resuelto"
-                    else None
-                )
-            v["revision_pendiente"] = int(
-                not all(
-                    v[f] for f in ("nombre", "solicitud", "subtipo", "fecha_registro")
-                )
-                or v["estado"] == "Por confirmar"
-                or bool(
-                    v["email"]
-                    and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", v["email"])
-                )
-            )
+            v["revision_pendiente"] = int(self.needs_review(v))
             v.update(
                 historico=old["historico"] if old else 1,
                 conocimiento_validado=0,

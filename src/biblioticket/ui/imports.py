@@ -1,16 +1,19 @@
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QEventLoop, Qt, Signal
+from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QProgressDialog,
     QTableWidget,
@@ -19,7 +22,8 @@ from PySide6.QtWidgets import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
-from biblioticket.application.imports import Imports
+from biblioticket.application.imports import RESOLUTIONS, Imports
+from biblioticket.application.knowledge import SECTIONS
 from biblioticket.domain.ticket import LEVELS, PRIORITIES, STATES
 from biblioticket.infrastructure.historical import IMAGES, safe_source
 
@@ -57,6 +61,140 @@ class Review(Editor):
 
 class BatchWorker(FileWork):
     advanced = Signal(int)
+
+
+class ImportConfirmation(QDialog):
+    """Revisa el estado que se importará y autoriza por separado la biblioteca."""
+
+    def __init__(self, service, rows, parent=None):
+        super().__init__(parent)
+        self.service = service
+        self.rows = rows
+        self.codes = [service.code(row.fields) for row in rows]
+        existing = service.existing_codes(set(self.codes))
+        self.exclusions = []
+        for row, code in zip(rows, self.codes, strict=True):
+            reason = ""
+            if row.errors:
+                reason = "Con errores"
+            elif not service.valid_code(code):
+                reason = "Corrija el código"
+            elif code in existing and not row.update:
+                reason = "Se omitirá por código existente"
+            self.exclusions.append(reason)
+        self.setWindowTitle("Confirmar importación histórica")
+        fit_dialog(self, 800, 560)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        self.resolution = QComboBox()
+        state_label = QLabel("Estado de resolución del lote")
+        state_label.setBuddy(self.resolution)
+        self.resolution.addItem("Seleccione el estado de resolución")
+        for mode in RESOLUTIONS:
+            self.resolution.addItem(mode, mode)
+        layout.addWidget(state_label)
+        layout.addWidget(self.resolution)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        panels = QHBoxLayout()
+        self.list = QListWidget()
+        self.list.setAccessibleName("Casos que se importarán")
+        for _ in rows:
+            self.list.addItem(QListWidgetItem())
+        panels.addWidget(self.list, 1)
+        self.content = QPlainTextEdit()
+        self.content.setAccessibleName("Contenido del caso para revisar")
+        self.content.setReadOnly(True)
+        panels.addWidget(self.content, 2)
+        layout.addLayout(panels, 1)
+
+        disclosure = QLabel(
+            "Para autorizar fuentes, revise que el contenido sea reutilizable "
+            "y esté libre de datos sensibles. Las combinaciones se validan desde el ticket."
+        )
+        disclosure.setWordWrap(True)
+        layout.addWidget(disclosure)
+        self.authorize = QCheckBox("Autorizo incorporar los casos aptos a la biblioteca")
+        layout.addWidget(self.authorize)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.confirm = buttons.button(QDialogButtonBox.Ok)
+        self.confirm.setText("Importar")
+        self.confirm.setObjectName("Primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resolution.currentIndexChanged.connect(self.refresh)
+        self.list.itemChanged.connect(self.refresh)
+        self.list.currentRowChanged.connect(self.show_content)
+        self.list.setCurrentRow(0)
+        self.refresh()
+
+    def show_content(self, index):
+        fields = self.rows[index].fields if index >= 0 else {}
+        self.content.setPlainText(
+            "\n\n".join(
+                f"{name.capitalize()}\n{fields.get(name) or '—'}"
+                for name in ("asunto", *SECTIONS)
+            )
+        )
+
+    def chosen(self):
+        return tuple(
+            index for index, row in enumerate(self.rows)
+            if not self.exclusions[index] and self.service.resolvable(row)
+            and self.list.item(index).checkState() == Qt.Checked
+        )
+
+    def refresh(self):
+        mode = self.resolution.currentData()
+        picked = set(self.chosen()) if mode == RESOLUTIONS[1] else set()
+        self.approvable = set()
+        pending = 0
+        with QSignalBlocker(self.list):
+            for index, row in enumerate(self.rows):
+                item = self.list.item(index)
+                fields = row.fields
+                resolvable = self.service.resolvable(row)
+                excluded = self.exclusions[index]
+                selectable = mode == RESOLUTIONS[1] and resolvable and not excluded
+                item.setFlags(
+                    (item.flags() | Qt.ItemIsUserCheckable) if selectable
+                    else (item.flags() & ~Qt.ItemIsUserCheckable)
+                )
+                if selectable and item.data(Qt.CheckStateRole) is None:
+                    item.setCheckState(Qt.Unchecked)
+                code = self.codes[index]
+                state = fields.get("estado") or "Por confirmar"
+                resolved = resolvable and (mode == RESOLUTIONS[0] or index in picked)
+                if resolved:
+                    state = "Resuelto"
+                elif state == "Resuelto":
+                    state = "Por confirmar"
+                review = self.service.needs_review({**fields, "estado": state})
+                pending += review and not excluded
+                if resolved and not (review or excluded or row.update):
+                    self.approvable.add((str(row.folder), code))
+                status = "Por revisar" if review else state
+                if excluded:
+                    status = excluded
+                elif (str(row.folder), code) in self.approvable:
+                    status = "Apto para biblioteca"
+                elif row.update:
+                    status += " · combinación"
+                item.setText(f"{code or row.folder.name} · {status}")
+        self.summary.setText(
+            f"{len(self.rows) - sum(map(bool, self.exclusions))} previstos para importar · "
+            f"{pending} por revisar · "
+            f"{len(self.approvable)} candidatos a biblioteca"
+            if mode else f"{len(self.rows)} casos seleccionados. Indique su estado de resolución."
+        )
+        self.authorize.setChecked(False)
+        self.authorize.setEnabled(bool(self.approvable))
+        self.confirm.setEnabled(bool(mode) and (mode != RESOLUTIONS[1] or bool(picked)))
 
 
 class ImportDialog(QDialog):
@@ -368,12 +506,24 @@ class ImportDialog(QDialog):
             row.warnings.append("Combinación autorizada")
             self.render(i, True)
 
+    def resolution(self, rows):
+        dialog = ImportConfirmation(self.service, rows, self)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return (
+            dialog.resolution.currentData(),
+            dialog.chosen(),
+            dialog.approvable if dialog.authorize.isChecked() else set(),
+        )
+
     def commit(self):
         rows = [self.rows[i] for i in self.marked()]
-        if not rows or not ask(
-            self, "Confirmar importación", f"¿Importar {len(rows)} carpetas revisadas?"
-        ):
+        if not rows:
             return
+        decision = self.resolution(rows)
+        if decision is None:
+            return
+        mode, chosen, approved = decision
         cancel = Event()
         progress = QProgressDialog(
             "Importando carpetas…", "Cancelar entre casos", 0, len(rows), self
@@ -382,11 +532,23 @@ class ImportDialog(QDialog):
         progress.setMinimumWidth(380)
         progress.setWindowModality(Qt.ApplicationModal)
         progress.canceled.connect(cancel.set)
-        worker = BatchWorker(
-            lambda: self.service.run(
-                rows, cancel.is_set, lambda done, _: worker.advanced.emit(done)
+        batch = []
+
+        def operation():
+            codes, excluded = self.service.apply_resolution(rows, mode, chosen)
+            batch.append(
+                self.service.run(
+                    rows, cancel.is_set, lambda done, _: worker.advanced.emit(done)
+                )
             )
-        )
+            summary = (
+                self.service.promote(batch[0], codes, approved_sources=approved)
+                if approved else {"added": [], "skipped": []}
+            )
+            summary["authorized"] = bool(approved)
+            return summary, excluded
+
+        worker = BatchWorker(operation)
         worker.advanced.connect(progress.setValue)
         loop = QEventLoop()
         worker.finished.connect(loop.quit)
@@ -397,7 +559,10 @@ class ImportDialog(QDialog):
         progress.close()
         if worker.error:
             raise worker.error
-        self.report(worker.result)
+        for i in self.marked():
+            self.render(i)
+        summary, excluded = worker.result
+        self.report(batch[0], summary, mode, excluded)
 
     def history(self):
         batches = self.service.s.rows("lotes_importacion")
@@ -410,7 +575,7 @@ class ImportDialog(QDialog):
         if ok:
             self.report(batches[labels.index(label)]["id"])
 
-    def report(self, batch):
+    def report(self, batch, summary=None, mode=None, excluded=()):
         entries = self.service.s.rows("items_importacion", lote_id=batch)
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Lote {batch}")
@@ -420,12 +585,26 @@ class ImportDialog(QDialog):
         text = QPlainTextEdit()
         text.setObjectName("MonoPreview")
         text.setReadOnly(True)
-        text.setPlainText(
-            "\n".join(
-                f"{r['codigo'] or r['origen']} · {r['resultado']} · {r['detalle'] or ''}"
-                for r in entries
-            )
+        lines = []
+        if mode:
+            lines.append(f"Resolución declarada: {mode}")
+        if summary is not None:
+            outside = [*excluded, *summary["skipped"]]
+            if not summary["authorized"]:
+                lines.append(
+                    "El lote no incorporó fuentes a la biblioteca."
+                )
+            else:
+                lines.append(
+                    f"Biblioteca: {len(summary['added'])} casos incorporados."
+                )
+            lines.extend(f"  Fuera de la base · {code} · {reason}" for code, reason in outside)
+            lines.append("")
+        lines.extend(
+            f"{r['codigo'] or r['origen']} · {r['resultado']} · {r['detalle'] or ''}"
+            for r in entries
         )
+        text.setPlainText("\n".join(lines))
         layout.addWidget(text, 1)
 
         def retry():

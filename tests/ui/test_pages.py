@@ -1,9 +1,12 @@
 """Prueba de humo de la ventana principal y sus páginas."""
 
+from threading import Event
+
 from PySide6.QtCore import QSettings, Qt
 
 from biblioticket.application.store import Store
 from biblioticket.ui.main_window import PAGES, Window
+from biblioticket.ui.work import LatestRead
 
 
 def make(store, code="#100", **changes):
@@ -34,6 +37,33 @@ def make(store, code="#100", **changes):
     )
 
 
+def test_latest_read_discards_obsolete_results(qtbot, qapp):
+    reader = LatestRead(qapp)
+    started, release = Event(), Event()
+    seen = []
+    reader.ready.connect(seen.append)
+
+    def first():
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("La prueba no liberó la primera lectura.")
+        return "obsoleto"
+
+    try:
+        reader.request(first)
+        qtbot.waitUntil(started.is_set)
+        reader.request(lambda: "intermedio")
+        reader.request(lambda: "actual")
+        release.set()
+        qtbot.waitUntil(lambda: bool(seen))
+        assert seen == ["actual"]
+    finally:
+        release.set()
+        reader.stop()
+        qtbot.waitUntil(lambda: reader.worker is None)
+        reader.deleteLater()
+
+
 def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
     store = Store(tmp_path / "almacen")
     key = make(store, "#100")
@@ -56,10 +86,11 @@ def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
         ] == list(PAGES)
 
         window.dashboard.refresh()
+        qtbot.waitUntil(lambda: window.dashboard.results.isEnabled())
         assert window.dashboard.cards["total"].value.text() == "3"
         assert window.dashboard.cards["resolved"].value.text() == "1"
-        assert "urgent" not in window.dashboard.cards
-        assert "cancelled" not in window.dashboard.cards
+        assert window.dashboard.cards["urgent"].value.text() == "1"
+        assert window.dashboard.states["Cancelado"].text() == "Cancelado · 0"
 
         page = window.tickets
         page.apply_filters({"states": ["Resuelto"]})
@@ -120,6 +151,7 @@ def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
         assert window.reminders.table.item(0, 1).text() == "#100"
 
         window.reports.preview()
+        qtbot.waitUntil(lambda: "Total activo: 3" in window.reports.summary.toPlainText())
         assert "Total activo: 3" in window.reports.summary.toPlainText()
         assert "Integridad SQLite: ok" in window.settings.diagnostics.toPlainText()
         assert "IA" in window.assistant_page.status.text()
@@ -151,16 +183,16 @@ def test_historical_filters_and_dashboard_population(qtbot, tmp_path):
         assert page.table.rowCount() == 1 and page.table.item(0, 0).text() == "#112"
         page.clear_filters()
         assert page.table.rowCount() == 2 and page.filters()["has_evidence"] is None
-        for key, expected in (
-            ("Por consultar", "#111"),
-            ("rate", "#111"),
-        ):
-            window.dashboard.cards[key].clicked.emit()
-            assert (
-                page.table.rowCount() == 1 and page.table.item(0, 0).text() == expected
-            )
+        qtbot.waitUntil(lambda: window.dashboard.results.isEnabled())
+        window.dashboard.states["Por consultar"].click()
+        assert page.table.rowCount() == 1 and page.table.item(0, 0).text() == "#111"
+        window.dashboard.cards["rate"].clicked.emit()
+        assert page.table.rowCount() == 1 and page.table.item(0, 0).text() == "#111"
+        window.dashboard.cards["urgent"].clicked.emit()
+        assert page.table.rowCount() == 1 and page.table.item(0, 0).text() == "#112"
         window.dashboard.period.setCurrentIndex(1)
-        window.dashboard.cards["Por consultar"].clicked.emit()
+        qtbot.waitUntil(lambda: window.dashboard.results.isEnabled())
+        window.dashboard.states["Por consultar"].click()
         assert page.filters()["date_from"] and page.table.rowCount() == 0
     finally:
         if window:
@@ -263,5 +295,5 @@ def test_ticket_actions_from_table(qtbot, tmp_path, monkeypatch):
         assert not store.tickets.rows("tickets", id=key)[0]["eliminado_en"]
         assert [row["id"] for row in store.search.tickets(restored_only=True)] == [key]
     finally:
-        window.close()
+        qtbot.waitUntil(lambda: window.close())
         store.close()

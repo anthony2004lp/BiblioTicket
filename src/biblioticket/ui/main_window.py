@@ -503,7 +503,10 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         for timer in (*self.startup_timers, self.daily_timer, self.tickets.timer):
             timer.stop()
-        workers = (self.worker, self.assistant_page.worker)
+        readers = (self.dashboard.reader, self.reports.reader)
+        for reader in readers:
+            reader.stop()
+        workers = (self.worker, self.assistant_page.worker, *(reader.worker for reader in readers))
         running = [worker for worker in workers if worker and worker.isRunning()]
         if running:
             event.ignore()

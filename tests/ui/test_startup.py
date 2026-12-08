@@ -31,6 +31,9 @@ def test_launch_twice(qapp, tmp_path, monkeypatch):
             QTimer.singleShot(50, close_window)
             return
         window = windows[0]
+        if window.dashboard.reader.worker is not None:
+            QTimer.singleShot(20, close_window)
+            return
         opened.append([label.text() for label in window.findChildren(QLabel)])
         window.close()
         qapp.quit()

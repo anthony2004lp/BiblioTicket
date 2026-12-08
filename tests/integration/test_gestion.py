@@ -106,6 +106,16 @@ def test_search_fts_filters_and_stats(store):
     assert stats["undated"] == 0
     assert 0 <= stats["resolution_rate"] <= 1
     assert stats["principals"]["Mesa de Ayuda"] == 3
+    for filters in (
+        {},
+        {"text_value": "ERP", "priorities": ["Urgente"], "tag": "erp"},
+        {"date_from": "2026-01-01", "date_to": "2026-01-31", "pending_review": False},
+        {"include_trash": True},
+        {"trash_only": True},
+        {"principal": -1},
+    ):
+        rows = store.search.tickets(limit=-1, **filters)
+        assert store.search.stats(**filters) == store.search.summarize(rows)
     assert store.search.similar(store.search.tickets("erp")[0]) is not None
     assert store.search.diagnostics()["fts"] == 4
 
@@ -220,6 +230,23 @@ def test_reports_reminders_and_safe_cells(store, tmp_path):
     assert workbook["Criterios"]["A1"].value == "Criterio"
     with pytest.raises(ValueError):
         store.reminders.add(key, "fecha", "")
+
+
+def test_failed_report_export_keeps_existing_file(store, tmp_path, monkeypatch):
+    from openpyxl import Workbook
+
+    destination = export(store, tmp_path / "reporte.xlsx")
+    previous = destination.read_bytes()
+
+    def fail_after_write(self, output):
+        output.write_bytes(b"archivo incompleto")
+        raise OSError("Error simulado al guardar")
+
+    monkeypatch.setattr(Workbook, "save", fail_after_write)
+    with pytest.raises(OSError, match="Error simulado"):
+        export(store, destination)
+    assert destination.read_bytes() == previous
+    assert list(tmp_path.glob(".biblioticket-*.tmp")) == []
 
 
 def test_backup_restore_and_prune(store, tmp_path):

@@ -7,6 +7,13 @@ from sqlalchemy import text
 
 OPEN_STATES = ("Pendiente", "En proceso", "En espera", "Por corregir", "Por consultar")
 STATE_ORDER = (*OPEN_STATES, "Resuelto", "Cancelado")
+DURATION_SQL = """
+    CASE WHEN date(substr(t.fecha_registro, 1, 10), '+0 days') = substr(t.fecha_registro, 1, 10)
+        AND date(substr(t.fecha_resolucion, 1, 10), '+0 days') = substr(t.fecha_resolucion, 1, 10)
+        AND substr(t.fecha_resolucion, 1, 10) >= substr(t.fecha_registro, 1, 10)
+    THEN julianday(substr(t.fecha_resolucion, 1, 10))
+        - julianday(substr(t.fecha_registro, 1, 10)) END
+"""
 
 
 def query_tokens(value):
@@ -23,8 +30,8 @@ class Search:
         with self.store.engine.connect() as c:
             return [dict(r) for r in c.execute(text(sql), params or {}).mappings()]
 
-    def tickets(
-        self,
+    @staticmethod
+    def _ticket_where(
         text_value="",
         *,
         states=None,
@@ -44,14 +51,10 @@ class Search:
         pending_review=None,
         has_evidence=None,
         favorite=None,
-        limit=500,
-        offset=0,
-        order="actualizado",
-        descending=True,
     ):
         match = query_tokens(text_value)
         where = ["1=1"]
-        params = {"limit": int(limit), "offset": int(offset)}
+        params = {}
         if match:
             where.append(
                 "t.id IN (SELECT rowid FROM tickets_fts WHERE tickets_fts MATCH :match)"
@@ -60,7 +63,7 @@ class Search:
         if unknown_date:
             where.append("t.fecha_registro IS NULL")
         if valid_duration:
-            where.append("date(t.fecha_resolucion) >= date(t.fecha_registro)")
+            where.append(f"({DURATION_SQL}) IS NOT NULL")
         if trash_only:
             where.append("t.eliminado_en IS NOT NULL")
         elif not include_trash:
@@ -117,6 +120,14 @@ class Search:
         if favorite is not None:
             exists = "EXISTS(SELECT 1 FROM favoritos f WHERE f.ticket_id=t.id)"
             where.append(exists if favorite else "NOT " + exists)
+        return " AND ".join(where), params
+
+    def tickets(
+        self, text_value="", *, limit=500, offset=0, order="actualizado",
+        descending=True, **filters
+    ):
+        where, params = self._ticket_where(text_value, **filters)
+        params.update(limit=int(limit), offset=int(offset))
         direction = "DESC" if descending else "ASC"
         order_sql = {
             "nombre": f"t.nombre COLLATE NOCASE {direction}",
@@ -148,7 +159,7 @@ class Search:
             LEFT JOIN categorias_principales cp ON cp.id=t.principal
             LEFT JOIN categorias_tipo ct ON ct.id=t.tipo
             LEFT JOIN categorias_subtipo cs ON cs.id=t.subtipo
-            WHERE {" AND ".join(where)}
+            WHERE {where}
             ORDER BY {order_sql}, t.id
             LIMIT :limit OFFSET :offset
         """
@@ -172,14 +183,82 @@ class Search:
         )
 
     def stats(self, date_from=None, date_to=None, **filters):
-        """Métricas conciliadas con la base; sin datos ficticios."""
-        rows = self.tickets(
-            date_from=date_from or None,
-            date_to=date_to or None,
-            limit=-1,
+        """Resume el universo filtrado sin materializar el contenido de los tickets."""
+        where, params = self._ticket_where(
+            date_from=date_from,
+            date_to=date_to,
             **filters,
         )
-        return self.summarize(rows)
+        groups = self.rows(
+            f"""
+            WITH summary_rows AS (
+                SELECT t.estado, t.prioridad, t.revision_pendiente, t.principal,
+                    t.tipo, cp.nombre AS principal_nombre, ct.nombre AS tipo_nombre,
+                    t.eliminado_en IS NOT NULL AS trashed,
+                    NULLIF(t.fecha_registro, '') IS NOT NULL AS dated,
+                    CASE WHEN t.estado = 'Resuelto' THEN ({DURATION_SQL}) END AS duration
+                FROM tickets t
+                LEFT JOIN categorias_principales cp ON cp.id=t.principal
+                LEFT JOIN categorias_tipo ct ON ct.id=t.tipo
+                WHERE {where}
+            )
+            SELECT estado, principal, tipo, principal_nombre, tipo_nombre, trashed,
+                COUNT(*) AS quantity,
+                COUNT(*) FILTER (WHERE revision_pendiente = 0) AS classified,
+                COUNT(*) FILTER (WHERE revision_pendiente != 0) AS review,
+                COUNT(*) FILTER (WHERE prioridad = 'Urgente'
+                    AND estado NOT IN ('Resuelto', 'Cancelado')) AS urgent,
+                SUM(dated) AS dated, SUM(duration) AS duration_total,
+                COUNT(duration) AS duration_count
+            FROM summary_rows
+            GROUP BY estado, principal, tipo, principal_nombre, tipo_nombre, trashed
+            ORDER BY principal, tipo, estado
+            """,
+            params,
+        )
+        counts = dict.fromkeys(STATE_ORDER, 0)
+        principals = {}
+        breakdown = {}
+        row_count = total = review = urgent = dated = classified_open = classified_resolved = 0
+        duration_total = duration_count = 0
+        for group in groups:
+            quantity = group["quantity"]
+            row_count += quantity
+            if group["trashed"]:
+                continue
+            state = group["estado"]
+            counts[state] = counts.get(state, 0) + quantity
+            name = group["principal_nombre"] or "Sin clasificar"
+            category = (group["principal"], name, group["tipo"], group["tipo_nombre"] or "Sin tipo")
+            breakdown[category] = breakdown.get(category, 0) + quantity
+            principals[name] = principals.get(name, 0) + quantity
+            total += quantity
+            review += group["review"]
+            urgent += group["urgent"]
+            dated += group["dated"]
+            duration_total += group["duration_total"] or 0
+            duration_count += group["duration_count"]
+            if state in OPEN_STATES:
+                classified_open += group["classified"]
+            elif state == "Resuelto":
+                classified_resolved += group["classified"]
+        denominator = classified_open + classified_resolved
+        return {
+            "row_count": row_count,
+            "total": total,
+            "counts": counts,
+            "open": sum(counts[state] for state in OPEN_STATES),
+            "resolved": counts["Resuelto"],
+            "cancelled": counts["Cancelado"],
+            "review": review,
+            "urgent": urgent,
+            "resolution_rate": classified_resolved / denominator if denominator else None,
+            "average_days": duration_total / duration_count if duration_count else None,
+            "dated": dated,
+            "undated": total - dated,
+            "principals": principals,
+            "breakdown": breakdown,
+        }
 
     @staticmethod
     def summarize(rows):
@@ -198,13 +277,12 @@ class Search:
             r["estado"] == "Resuelto" and not r["revision_pendiente"] for r in active
         )
         denominator = classified_resolved + classified_open
-        urgent = [
-            r
-            for r in active
+        urgent = sum(
+            1 for r in active
             if r["prioridad"] == "Urgente"
             and r["estado"] not in ("Resuelto", "Cancelado")
-        ]
-        review = [r for r in active if r["revision_pendiente"]]
+        )
+        review = sum(1 for r in active if r["revision_pendiente"])
         dated = [r for r in active if r["fecha_registro"]]
         undated = len(active) - len(dated)
         days = []
@@ -234,15 +312,14 @@ class Search:
             breakdown[group] = breakdown.get(group, 0) + 1
             principals[name] = principals.get(name, 0) + 1
         return {
+            "row_count": len(rows),
             "total": len(active),
             "counts": counts,
             "open": open_count,
             "resolved": resolved,
             "cancelled": counts["Cancelado"],
-            "review": len(review),
-            "urgent": len(urgent),
-            "urgent_rows": urgent,
-            "review_rows": review,
+            "review": review,
+            "urgent": urgent,
             "resolution_rate": (classified_resolved / denominator)
             if denominator
             else None,

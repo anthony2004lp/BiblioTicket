@@ -2,6 +2,7 @@
 
 import shutil
 from datetime import date
+from functools import partial
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QBrush, QColor
@@ -26,12 +27,12 @@ from PySide6.QtWidgets import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
-from biblioticket.application.reports import export
+from biblioticket.application.reports import criteria_details, export
 from biblioticket.domain.ticket import STATES
 
 from .design import ChoiceBox, WrappingRow, make_card, tone_colors
 from .tickets import ask, button, show_error
-from .work import perform
+from .work import LatestRead, perform
 
 
 class RemindersPage(QWidget):
@@ -205,6 +206,10 @@ class ReportsPage(QWidget):
         super().__init__()
         self.store = store
         self.main_window = window
+        self.ticket_filters = None
+        self.reader = LatestRead(self)
+        self.reader.ready.connect(self.render_preview)
+        self.reader.failed.connect(self.preview_failed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -229,7 +234,7 @@ class ReportsPage(QWidget):
         export_btn.setObjectName("Primary")
         layout.addLayout(top)
 
-        filter_card, filter_box = make_card("FilterCard", margins=(14, 12, 14, 12), spacing=8)
+        self.filter_card, filter_box = make_card("FilterCard", margins=(14, 12, 14, 12), spacing=8)
         filters = WrappingRow()
         filters.setSpacing(8)
         self.by_date = QCheckBox("Filtrar por fecha")
@@ -260,7 +265,15 @@ class ReportsPage(QWidget):
         ):
             filters.addWidget(widget)
         filter_box.addLayout(filters)
-        layout.addWidget(filter_card)
+        layout.addWidget(self.filter_card)
+
+        self.ticket_context, context = make_card("FilterCard", margins=(14, 12, 14, 12))
+        context_row = WrappingRow()
+        context_row.addWidget(QLabel("Filtros de la lista de Tickets"))
+        button(context_row, "Usar filtros de Reportes", self.reset_ticket_filters)
+        context.addLayout(context_row)
+        self.ticket_context.hide()
+        layout.addWidget(self.ticket_context)
 
         summary_card, summary_box = make_card("SectionCard")
         summary_title = QLabel("Resumen del reporte")
@@ -269,6 +282,7 @@ class ReportsPage(QWidget):
         self.summary = QPlainTextEdit()
         self.summary.setObjectName("MonoPreview")
         self.summary.setReadOnly(True)
+        self.summary.setPlainText("Pulse Vista previa para cargar el resumen.")
         summary_box.addWidget(self.summary, 1)
         layout.addWidget(summary_card, 1)
 
@@ -277,9 +291,10 @@ class ReportsPage(QWidget):
         self.by_date.toggled.connect(self.preview)
         self.date_from.dateChanged.connect(self.preview)
         self.date_to.dateChanged.connect(self.preview)
-        self.preview()
 
     def filters(self):
+        if self.ticket_filters is not None:
+            return self.ticket_filters.copy()
         return {
             "date_from": (
                 self.date_from.date().toString("yyyy-MM-dd")
@@ -295,6 +310,17 @@ class ReportsPage(QWidget):
             "principal": self.principal.currentData(),
         }
 
+    def use_ticket_filters(self, criteria):
+        self.ticket_filters = criteria.copy()
+        self.filter_card.hide()
+        self.ticket_context.show()
+
+    def reset_ticket_filters(self):
+        self.ticket_filters = None
+        self.ticket_context.hide()
+        self.filter_card.show()
+        self.refresh()
+
     def refresh(self):
         selected = self.principal.currentData()
         self.principal.blockSignals(True)
@@ -307,13 +333,34 @@ class ReportsPage(QWidget):
         self.preview()
 
     def preview(self):
-        stats = self.store.search.stats(**self.filters())
-        lines = [
+        self.summary.setPlainText("Calculando el resumen…")
+        self.reader.request(partial(
+            self.read_preview, self.filters(), self.ticket_filters is not None
+        ))
+
+    def read_preview(self, criteria, show_criteria):
+        details = criteria_details(self.store, criteria) if show_criteria else []
+        stats = self.store.search.stats(**{
+            name: value for name, value in criteria.items()
+            if name not in ("order", "descending")
+        })
+        return details, stats
+
+    def preview_failed(self):
+        self.summary.setPlainText("No se pudo calcular el resumen. Pulse Vista previa para reintentar.")
+
+    def render_preview(self, result):
+        details, stats = result
+        lines = [f"{label}: {value}" for label, value in details]
+        if lines:
+            lines.append("")
+        lines += [
+            f"Filas para exportar: {stats['row_count']}",
             f"Total activo: {stats['total']}",
             f"Abiertos: {stats['open']}",
             f"Resueltos: {stats['resolved']}",
-            # f"Cancelados: {stats['cancelled']}",
-            # f"Urgente sin resolver: {stats['urgent']}",
+            f"Cancelados: {stats['cancelled']}",
+            f"Urgentes sin resolver: {stats['urgent']}",
             f"Por revisar: {stats['review']}",
             "Tasa de resolución: "
             + (
@@ -337,6 +384,7 @@ class ReportsPage(QWidget):
         self.summary.setPlainText("\n".join(lines))
 
     def save(self):
+        filters = self.filters()
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Exportar reporte",
@@ -345,8 +393,6 @@ class ReportsPage(QWidget):
         )
         if not path:
             return
-        filters = self.filters()
-        filters["text_value"] = ""
         try:
             result = perform(self, export, self.store, path, filters)
         except (ValueError, OSError, SQLAlchemyError) as exc:

@@ -56,9 +56,15 @@ class ChoiceBox(QComboBox):
 
     def showPopup(self):
         view = self.view()
-        content = view.sizeHintForColumn(self.modelColumn())
+        metrics = self.fontMetrics()
+        widths = [metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())]
+        content = max(view.sizeHintForColumn(self.modelColumn()), max(widths, default=0))
         margin = 2 * view.frameWidth() + view.verticalScrollBar().sizeHint().width() + 12
-        limit = self.popup_limit()
+        available = self.screen().availableGeometry().width() - 8
+        limit = min(available, max(self.popup_limit(), content + margin))
+        for index, width in enumerate(widths):
+            if width + margin > limit and self.itemData(index, Qt.ToolTipRole) is None:
+                self.setItemData(index, self.itemText(index), Qt.ToolTipRole)
         view.setMinimumWidth(min(max(self.width(), content + margin), limit))
         view.setMaximumWidth(limit)
         super().showPopup()

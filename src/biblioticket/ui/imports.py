@@ -30,6 +30,7 @@ from .work import FileWork, perform
 
 class Review(Editor):
     edit_attachments = False
+    offer_templates = False
 
     def __init__(self, service, row, parent):
         self.row = row
@@ -37,7 +38,7 @@ class Review(Editor):
         self.setWindowTitle("Revisar histórico · " + row.folder.name)
         self.resolved_date = self.fields["fecha_resolucion"]
         if row.person:
-            self.person.setCurrentIndex(max(0, self.person.findData(row.person)))
+            self.person.select(row.person)
 
     def save(self):
         fields = self.values()
@@ -46,7 +47,8 @@ class Review(Editor):
         ):
             return
         fields["fecha_resolucion"] = self.resolved_date.text().strip()
-        self.row.person = self.person.currentData()
+        self.person.clear_search()
+        self.row.person = self.person.selected_data()
         self.row.clear_resolution = False
         self.row.fields.update(fields)
         self.row.confirmed = fields["estado"] == "Resuelto"

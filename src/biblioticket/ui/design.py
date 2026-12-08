@@ -2,25 +2,48 @@
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QModelIndex,
     QPointF,
     QPropertyAnimation,
     QRect,
     QRectF,
     QSize,
     Qt,
+    QTimer,
+    Signal,
 )
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QStandardItem,
+    QStandardItemModel,
+)
 from PySide6.QtWidgets import (
     QComboBox,
+    QCompleter,
     QFrame,
     QGraphicsOpacityEffect,
+    QHBoxLayout,
     QLabel,
     QLayout,
+    QLineEdit,
     QListView,
     QProxyStyle,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from .theme import tokens
@@ -86,60 +109,144 @@ class ChoiceBox(QComboBox):
         self.fit_completer()
 
 
-class FilterChoiceBox(ChoiceBox):
-    """Desplegable editable para buscar; el texto escrito no es un valor."""
+class ApplicantDelegate(QStyledItemDelegate):
+    NAME = Qt.UserRole + 1
+    DETAILS = Qt.UserRole + 2
 
-    def __init__(self, placeholder="", parent=None):
+    def sizeHint(self, option, index):
+        return QSize(1, option.fontMetrics.height() * 2 + 12)
+
+    def paint(self, painter, option, index):
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        styled.text = ""
+        styled.widget.style().drawControl(QStyle.CE_ItemViewItem, styled, painter, styled.widget)
+        rect = styled.rect.adjusted(10, 5, -10, -5)
+        selected = bool(styled.state & QStyle.State_Selected)
+        painter.save()
+        painter.setPen(styled.palette.color(QPalette.HighlightedText if selected else QPalette.Text))
+        bold = QFont(styled.font)
+        bold.setBold(True)
+        painter.setFont(bold)
+        metrics = QFontMetrics(bold)
+        name = metrics.elidedText(index.data(self.NAME) or "", Qt.ElideRight, rect.width())
+        painter.drawText(rect.left(), rect.top() + metrics.ascent(), name)
+        painter.setFont(styled.font)
+        if not selected:
+            painter.setPen(styled.palette.color(QPalette.PlaceholderText))
+        metrics = styled.fontMetrics
+        details = metrics.elidedText(index.data(self.DETAILS) or "", Qt.ElideRight, rect.width())
+        painter.drawText(rect.left(), rect.top() + metrics.height() + metrics.ascent(), details)
+        painter.restore()
+
+
+class ApplicantPicker(QWidget):
+    """Busca solicitantes sin confundir el texto escrito con una selección."""
+
+    selected = Signal()
+    MAX_WIDTH = 420
+    MAX_ROWS = 6
+
+    def __init__(self, people, parent=None):
         super().__init__(parent)
-        self._committed = -1
-        self.setEditable(True)
-        self.setInsertPolicy(QComboBox.NoInsert)
-        self.setMaxVisibleItems(12)
-        if self.lineEdit():
-            self.lineEdit().setPlaceholderText(placeholder)
-            self.lineEdit().editingFinished.connect(self.clear_search)
-            self.lineEdit().returnPressed.connect(self.clear_search)
-        completer = self.completer()
-        if completer is not None:
-            completer.setCaseSensitivity(Qt.CaseInsensitive)
-            completer.setFilterMode(Qt.MatchContains)
-            view = QListView()
-            view.setUniformItemSizes(True)
-            view.setTextElideMode(Qt.ElideRight)
-            view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            completer.setPopup(view)
-            self.fit_completer()
-        self.currentIndexChanged.connect(self._remember)
+        self._person = None
+        self._names = {}
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Buscar por nombre, usuario o correo")
+        self.search.setAccessibleName("Catálogo de solicitantes")
+        self.setFocusProxy(self.search)
+        layout.addWidget(self.search, 1)
+        self.browse = QToolButton()
+        self.browse.setArrowType(Qt.DownArrow)
+        self.browse.setAccessibleName("Mostrar solicitantes")
+        self.browse.setToolTip(self.browse.accessibleName())
+        self.browse.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.browse.clicked.connect(self.show_all)
+        layout.addWidget(self.browse)
 
-    def _remember(self, index):
-        if index >= 0 and self.currentText() == self.itemText(index):
-            self._committed = index
+        model = QStandardItemModel(self)
+        for person in sorted(people, key=lambda p: ((p["nombre"] or "").casefold(), p["id"])):
+            name = person["nombre"] or ""
+            details = " · ".join(person[field] for field in ("user", "empresa", "email") if person[field])
+            label = " · ".join(part for part in (name, details) if part)
+            item = QStandardItem(label)
+            item.setData(person["id"], Qt.UserRole)
+            item.setData(name, ApplicantDelegate.NAME)
+            item.setData(details or f"ID {person['id']}", ApplicantDelegate.DETAILS)
+            item.setToolTip(f"{label} · ID {person['id']}")
+            model.appendRow(item)
+            self._names[person["id"]] = name
+
+        self.popup = QListView()
+        self.popup.setObjectName("ApplicantPopup")
+        self.popup.setItemDelegate(ApplicantDelegate(self.popup))
+        self.popup.setUniformItemSizes(True)
+        self.popup.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.completer = QCompleter(model, self)
+        self.completer.setCompletionRole(Qt.DisplayRole)
+        self.completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchContains)
+        self.completer.setMaxVisibleItems(self.MAX_ROWS)
+        self.completer.setPopup(self.popup)
+        self.completer.setWidget(self.search)
+        self.completer.activated[QModelIndex].connect(self.choose)
+        self.search.textEdited.connect(self.suggest)
+        self.search.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.search and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if self.popup.isVisible():
+                    self.choose(self.popup.currentIndex())
+                return True
+            if event.key() == Qt.Key_Escape and self.popup.isVisible():
+                self.clear_search()
+                return True
+        elif watched is self.search and event.type() == QEvent.FocusOut:
+            QTimer.singleShot(0, self, self.restore_unfinished_search)
+        return super().eventFilter(watched, event)
+
+    def show_all(self):
+        self.search.setFocus()
+        self.suggest("")
+
+    def suggest(self, text):
+        self.completer.setCompletionPrefix(text.strip())
+        model = self.completer.completionModel()
+        if model.rowCount() == 0:
+            self.popup.hide()
+            return
+        width = min(self.width(), self.MAX_WIDTH, self.screen().availableGeometry().width() - 8)
+        self.popup.setPalette(self.search.palette())
+        self.popup.setFixedWidth(width)
+        self.completer.complete(QRect(0, 0, width, self.search.height()))
+        self.popup.setCurrentIndex(model.index(0, 0) if model.rowCount() == 1 else QModelIndex())
+
+    def choose(self, index):
+        if index.isValid():
+            self.select(index.data(Qt.UserRole))
+
+    def select(self, key):
+        self._person = key if key in self._names else None
+        self.clear_search()
+        if self._person is not None:
+            self.selected.emit()
+
+    def restore_unfinished_search(self):
+        if not self.search.hasFocus() and not self.popup.isVisible():
+            self.clear_search()
 
     def clear_search(self):
-        """Descarta texto libre y recupera la selección o el marcador."""
-        index = self.currentIndex()
-        if index >= 0 and self.currentText() == self.itemText(index):
-            return
-        if 0 <= self._committed < self.count():
-            self.setCurrentIndex(self._committed)
-            self.setEditText(self.itemText(self._committed))
-        else:
-            self._committed = -1
-            self.setCurrentIndex(-1)
-            self.setEditText("")
-
-    def select(self, data):
-        """Fija la selección por dato o vuelve al marcador vacío."""
-        index = self.findData(data) if data else -1
-        self._committed = index
-        self.setCurrentIndex(index)
-        self.setEditText(self.itemText(index) if index >= 0 else "")
+        self.popup.hide()
+        self.search.setText(self._names.get(self._person, ""))
 
     def selected_data(self):
-        index = self.currentIndex()
-        if index < 0 or self.currentText() != self.itemText(index):
-            return None
-        return self.itemData(index)
+        if self.search.text() == self._names.get(self._person):
+            return self._person
+        return None
 
 
 class WrappingRow(QLayout):

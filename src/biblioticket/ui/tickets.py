@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QTabWidget,
@@ -40,7 +41,7 @@ from biblioticket.infrastructure.ticket_files import digest
 from biblioticket.infrastructure.word_documents import DOCX_MIME, document_text
 from biblioticket.infrastructure.workbooks import XLSX_MIME, open_evidence_workbook
 
-from .design import ChoiceBox, FilterChoiceBox, fit_dialog
+from .design import ApplicantPicker, ChoiceBox, fit_dialog
 from .work import perform
 
 EVIDENCE_FILTER = "Evidencias (*.docx *.xlsx *.png *.jpg *.jpeg *.webp)"
@@ -70,8 +71,50 @@ def show_error(parent, exc):
     QMessageBox.warning(parent, "BiblioTicket", message)
 
 
+class TicketTemplateDialog(QDialog):
+    def __init__(self, templates, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Usar plantilla")
+        fit_dialog(self, 640, 440)
+        layout = QVBoxLayout(self)
+        fields = QFormLayout()
+        self.templates = ChoiceBox()
+        for template in sorted(templates, key=lambda row: (row["titulo"].casefold(), row["id"])):
+            label = template["titulo"]
+            if template["categoria"]:
+                label += f" · {template['categoria']}"
+            self.templates.addItem(label, template["contenido"])
+        fields.addRow("&Plantilla", self.templates)
+        self.target = ChoiceBox()
+        for key, label in (
+            ("solicitud", "Solicitud"),
+            ("diagnostico", "Diagnóstico"),
+            ("resolucion", "Resolución"),
+        ):
+            self.target.addItem(label, key)
+        fields.addRow("&Aplicar en", self.target)
+        layout.addLayout(fields)
+
+        self.preview = QPlainTextEdit()
+        self.preview.setAccessibleName("Vista previa de la plantilla")
+        self.preview.setReadOnly(True)
+        self.templates.currentIndexChanged.connect(self.show_preview)
+        self.show_preview()
+        layout.addWidget(self.preview, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Aplicar plantilla")
+        buttons.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def show_preview(self):
+        self.preview.setPlainText(self.templates.currentData() or "")
+
+
 class Editor(QDialog):
     edit_attachments = True
+    offer_templates = True
 
     def __init__(self, service, record, parent):
         super().__init__(parent)
@@ -85,6 +128,7 @@ class Editor(QDialog):
         box.setSpacing(12)
 
         tabs = QTabWidget()
+        self.tabs = tabs
         box.addWidget(tabs, 1)
         forms = []
         for title in ("Solicitante", "Clasificación", "Solicitud", "Resolución"):
@@ -96,22 +140,11 @@ class Editor(QDialog):
             forms.append(form)
         person_form, class_form, request_form, closure_form = forms
 
-        self.person = FilterChoiceBox("Nuevo solicitante")
-        self.person.setToolTip(
-            "Escriba para filtrar el catálogo. Elija una persona para completar "
-            "nombre, empresa, usuario y correo."
-        )
-        for p in service.rows("solicitantes"):
-            label = " · ".join(str(p[k]) for k in PERSON if p[k]) + f" ({p['id']})"
-            self.person.addItem(label, p["id"])
-            self.person.setItemData(
-                self.person.count() - 1, label, Qt.ToolTipRole
-            )
+        self.person = ApplicantPicker(service.rows("solicitantes"))
         person_form.addRow("Catálogo de solicitantes", self.person)
         catalog_hint = QLabel(
-            "Elija una persona registrada para reutilizar nombre, empresa, usuario y "
-            "correo. Puede escribir para filtrar; si no existe, complete los datos "
-            "manualmente y el solicitante se registrará al guardar."
+            "Elija con clic o con las flechas y Enter. Para un solicitante nuevo, "
+            "complete los campos manualmente."
         )
         catalog_hint.setObjectName("Subtitle")
         catalog_hint.setWordWrap(True)
@@ -162,10 +195,10 @@ class Editor(QDialog):
         self.fields["fecha_registro"].setPlaceholderText(
             "AAAA-MM-DD · desconocida"
             if self.record.get("historico")
-            else "AAAA-MM-DD · hoy por defecto"
+            else "AAAA-MM-DD · ahora por defecto"
         )
         self.person.select(self.record.get("solicitante_id"))
-        self.person.currentIndexChanged.connect(self.fill_person)
+        self.person.selected.connect(self.fill_person)
         self.populate(0, True)
         for i, field in enumerate(("principal", "tipo")):
             self.fields[field].currentIndexChanged.connect(
@@ -217,9 +250,38 @@ class Editor(QDialog):
             cancel_btn.setText("Cancelar")
         controls.accepted.connect(self.save)
         controls.rejected.connect(self.reject)
-        box.addWidget(controls)
+        footer = QHBoxLayout()
+        if self.offer_templates:
+            button(footer, "Usar plantilla…", self.use_template)
+        footer.addWidget(controls, 1)
+        box.addLayout(footer)
         self.initial = self.values()
         QShortcut(QKeySequence.Save, self, activated=self.save)
+
+    def use_template(self):
+        try:
+            templates = self.service.store.knowledge.templates()
+        except SQLAlchemyError as exc:
+            show_error(self, exc)
+            return
+        if not templates:
+            show_error(self, ValueError("Cree una plantilla en Biblioteca para usarla aquí."))
+            return
+        dialog = TicketTemplateDialog(templates, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        field = self.fields[dialog.target.currentData()]
+        content = dialog.templates.currentData()
+        current = field.toPlainText()
+        if current == content:
+            return
+        label = dialog.target.currentText()
+        if current and not ask(self, "Reemplazar texto", f"¿Reemplazar el texto de «{label}» por la plantilla?"):
+            return
+        self.tabs.setCurrentWidget(field.parentWidget())
+        field.setFocus()
+        field.selectAll()
+        field.insertPlainText(content)
 
     def choose_files(self, replace=False):
         if replace:

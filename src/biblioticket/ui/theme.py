@@ -453,7 +453,7 @@ def stylesheet(name="Claro"):
     QComboBox {{
         combobox-popup: 0;
     }}
-    QComboBox QAbstractItemView {{
+    QComboBox QAbstractItemView, QListView#ApplicantPopup {{
         background: {t['surface']};
         color: {t['text']};
         border: 1px solid {t['border']};

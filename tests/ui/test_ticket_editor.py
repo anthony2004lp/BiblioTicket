@@ -1,9 +1,120 @@
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QDialog, QPushButton
 
 from biblioticket.application.store import Store
+from biblioticket.ui import tickets
 from biblioticket.ui.tickets import Editor, EvidenceDialog, TicketDesk
 from biblioticket.ui.window import Window
+
+
+def test_applicant_picker_is_compact_and_fills_fields(qtbot, tmp_path):
+    store = Store(tmp_path / "datos")
+    first = {
+        "nombre": "Ana Ruiz", "empresa": "Soporte", "user": "aruiz", "email": "ana@example.test",
+    }
+    second = {
+        "nombre": "Ana Ruiz", "empresa": "Operaciones",
+        "user": "ana.ops", "email": "ana.ops@example.test",
+    }
+    others = [
+        {"nombre": f"Persona sintética {number:02}", "empresa": "Oficina de pruebas " * 8,
+         "user": "", "email": ""}
+        for number in range(20)
+    ]
+    try:
+        with store.engine.begin() as connection:
+            connection.execute(store.tickets.people.insert(), [first, second, *others])
+        editor = Editor(store.tickets, None, None)
+        qtbot.addWidget(editor)
+        editor.resize(820, 520)
+        editor.show()
+        picker = editor.person
+
+        qtbot.mouseClick(picker.browse, Qt.LeftButton)
+        qtbot.waitUntil(picker.popup.isVisible)
+        assert picker.popup.width() <= picker.MAX_WIDTH
+        assert picker.popup.width() < editor.width()
+        assert picker.popup.verticalScrollBar().maximum() > 0
+        assert picker.popup.height() <= picker.popup.sizeHintForRow(0) * picker.MAX_ROWS + 10
+        picker.clear_search()
+
+        qtbot.keyClicks(picker.search, "ANA.OPS")
+        qtbot.waitUntil(picker.popup.isVisible)
+        qtbot.keyClick(picker.search, Qt.Key_Return)
+        assert picker.selected_data() is not None
+        assert all(editor.fields[field].text() == value for field, value in second.items())
+        assert editor.isVisible()
+
+        picker.search.selectAll()
+        qtbot.keyClicks(picker.search, "Ana Ruiz")
+        qtbot.waitUntil(lambda: picker.popup.isVisible() and picker.popup.model().rowCount() == 2)
+        row = picker.popup.model().index(0, 0)
+        qtbot.mouseClick(picker.popup.viewport(), Qt.LeftButton, pos=picker.popup.visualRect(row).center())
+        assert all(editor.fields[field].text() == value for field, value in first.items())
+
+        picker.search.selectAll()
+        qtbot.keyClicks(picker.search, "Ana Ruiz")
+        qtbot.waitUntil(lambda: picker.popup.isVisible() and picker.popup.model().rowCount() == 2)
+        qtbot.keyClick(picker.popup, Qt.Key_Down)
+        qtbot.keyClick(picker.popup, Qt.Key_Down)
+        qtbot.keyClick(picker.popup, Qt.Key_Return)
+        assert all(editor.fields[field].text() == value for field, value in second.items())
+
+        picker.search.selectAll()
+        qtbot.keyClicks(picker.search, "ana@example.test")
+        qtbot.waitUntil(picker.popup.isVisible)
+        qtbot.keyClick(picker.search, Qt.Key_Enter)
+        assert all(editor.fields[field].text() == value for field, value in first.items())
+
+        picker.search.selectAll()
+        qtbot.keyClicks(picker.search, "Sin coincidencias")
+        qtbot.keyClick(picker.search, Qt.Key_Return)
+        assert editor.isVisible()
+        assert all(editor.fields[field].text() == value for field, value in first.items())
+        assert not picker.popup.isVisible()
+        picker.clear_search()
+        assert picker.search.text() == first["nombre"]
+        editor.accept()
+    finally:
+        store.close()
+
+
+def test_use_template_previews_and_protects_existing_text(qtbot, tmp_path, monkeypatch):
+    store = Store(tmp_path / "datos")
+    try:
+        store.knowledge.save_template({
+            "titulo": "Acceso", "categoria": "Soporte", "contenido": "Solución sintética",
+        })
+        store.knowledge.save_template({
+            "titulo": "Archivada", "contenido": "Contenido antiguo", "activo": 0,
+        })
+        editor = Editor(store.tickets, None, None)
+        qtbot.addWidget(editor)
+        editor.fields["solicitud"].setPlainText("Solicitud original")
+        editor.fields["resolucion"].setPlainText("Texto escrito")
+
+        def select_template(dialog):
+            assert dialog.templates.count() == 1
+            assert dialog.preview.toPlainText() == "Solución sintética"
+            dialog.target.setCurrentIndex(dialog.target.findData("resolucion"))
+            return QDialog.Accepted
+
+        monkeypatch.setattr(tickets.TicketTemplateDialog, "exec", select_template)
+        confirmations = iter((False, True))
+        monkeypatch.setattr(tickets, "ask", lambda *_: next(confirmations))
+        use = next(b for b in editor.findChildren(QPushButton) if b.text() == "Usar plantilla…")
+        use.click()
+        assert editor.fields["resolucion"].toPlainText() == "Texto escrito"
+        use.click()
+        assert editor.fields["resolucion"].toPlainText() == "Solución sintética"
+        assert editor.fields["solicitud"].toPlainText() == "Solicitud original"
+        assert editor.fields["estado"].currentText() == "Pendiente"
+        assert not store.tickets.rows("tickets")
+        editor.fields["resolucion"].undo()
+        assert editor.fields["resolucion"].toPlainText() == "Texto escrito"
+        editor.accept()
+    finally:
+        store.close()
 
 
 def test_editor_and_dependent_lists(qtbot, tmp_path):
@@ -17,13 +128,8 @@ def test_editor_and_dependent_lists(qtbot, tmp_path):
         qtbot.addWidget(desk)
         editor = Editor(store.tickets, None, desk)
         qtbot.addWidget(editor)
-        assert editor.person.isEditable()
-        assert editor.person.lineEdit().placeholderText() == "Nuevo solicitante"
-        assert editor.person.currentIndex() == -1
-        assert all(
-            editor.person.itemText(i) != "Nuevo solicitante"
-            for i in range(editor.person.count())
-        )
+        assert editor.person.search.placeholderText() == "Buscar por nombre, usuario o correo"
+        assert editor.person.selected_data() is None
         editor.fields["codigo"].setText("0042")
         editor.fields["nombre"].setText("Persona ficticia")
         editor.fields["solicitud"].setPlainText("Solicitud sintética")
@@ -43,16 +149,14 @@ def test_editor_and_dependent_lists(qtbot, tmp_path):
         reopened = Editor(store.tickets, desk.selected(), desk)
         qtbot.addWidget(reopened)
         person_id = desk.selected()["solicitante_id"]
-        person_index = reopened.person.findData(person_id)
-        assert person_index >= 0
-        assert reopened.person.currentText() == reopened.person.itemText(person_index)
-        reopened.person.setEditText("persona")
+        assert reopened.person.selected_data() == person_id
+        assert reopened.person.search.text() == "Persona ficticia"
+        reopened.person.search.setText("persona")
         assert reopened.person.selected_data() is None
         reopened.person.clear_search()
-        assert reopened.person.currentText() == reopened.person.itemText(person_index)
+        assert reopened.person.selected_data() == person_id
         reopened.fields["nombre"].setText("")
-        reopened.person.setCurrentIndex(-1)
-        reopened.person.setCurrentIndex(person_index)
+        reopened.person.select(person_id)
         assert reopened.fields["nombre"].text() == "Persona ficticia"
 
         evidence = EvidenceDialog(store.tickets, desk.selected(), desk)

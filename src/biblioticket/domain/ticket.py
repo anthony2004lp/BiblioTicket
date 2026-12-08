@@ -1,7 +1,9 @@
 """Datos editables y reglas del ticket manual."""
 
 import re
-from datetime import date
+from datetime import UTC, datetime
+
+from .dates import canonical
 
 STATES = (
     "Pendiente",
@@ -56,10 +58,32 @@ def manual_fields(data, *, historic=False):
     if historic and not v["fecha_registro"]:
         v["fecha_registro"] = None
         return v
-    try:
-        v["fecha_registro"] = date.fromisoformat(
-            v["fecha_registro"] or date.today().isoformat()
-        ).isoformat()
-    except ValueError as exc:
-        raise ValueError("Ingrese la fecha de registro como AAAA-MM-DD.") from exc
+    stamp = canonical(v["fecha_registro"])
+    if stamp:
+        v["fecha_registro"] = stamp
+    elif v["fecha_registro"]:
+        raise ValueError(
+            "Ingrese la fecha de registro como AAAA-MM-DD o AAAA-MM-DD HH:MM."
+        )
+    else:
+        v["fecha_registro"] = datetime.now(UTC).isoformat()
     return v
+
+
+def needs_review(fields):
+    """Indica si un registro importado aún requiere una decisión humana.
+
+    Un ticket resuelto se considera completo con su solución: una fecha de
+    registro desconocida no lo devuelve a revisión.
+    """
+    essential = ["nombre", "solicitud", "subtipo"]
+    if fields.get("estado") == "Resuelto":
+        essential.append("resolucion")
+    else:
+        essential.append("fecha_registro")
+    email = fields.get("email") or ""
+    return bool(
+        not all(fields.get(f) for f in essential)
+        or fields.get("estado") in (None, "", "Por confirmar")
+        or (email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
+    )

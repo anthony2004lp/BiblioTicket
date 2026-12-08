@@ -1,6 +1,7 @@
 import hashlib
 import sqlite3
 import zipfile
+from datetime import date
 from unittest.mock import patch
 
 import pytest
@@ -179,7 +180,7 @@ def test_upgrade_from_0002(tmp_path):
             )
             assert (
                 c.exec_driver_sql("select version_num from alembic_version").scalar()
-                == "0006"
+                == "0007"
             )
             assert c.exec_driver_sql("pragma foreign_key_check").all() == []
             assert c.exec_driver_sql("pragma integrity_check").scalar() == "ok"
@@ -228,7 +229,7 @@ def test_upgrade_from_0005_preserves_pending_evidence(tmp_path):
         with store.engine.connect() as c:
             assert (
                 c.exec_driver_sql("select version_num from alembic_version").scalar()
-                == "0006"
+                == "0007"
             )
             assert (
                 c.exec_driver_sql("select count(*) from evidencias_pendientes").scalar()
@@ -305,3 +306,59 @@ def test_pending_attachment_survives_reopen(store, tmp_path, qapp):
     finally:
         reopened.close()
 
+
+
+def test_nueva_fecha_de_registro_toma_el_momento_de_guardar(store):
+    key = store.tickets.save(sample(fecha_registro=""))
+    fecha = store.tickets.rows("tickets", id=key)[0]["fecha_registro"]
+    assert "T" in fecha and fecha[:10] == date.today().isoformat()
+
+
+def test_fecha_de_registro_manual_conserva_su_precision(store):
+    key = store.tickets.save(sample(fecha_registro="2026-12-07"))
+    assert store.tickets.rows("tickets", id=key)[0]["fecha_registro"] == "2026-12-07"
+
+
+def test_filtro_por_fecha_incluye_el_mismo_dia_con_hora(store):
+    key = store.tickets.save(sample(fecha_registro="2026-12-07T14:31:00+00:00"))
+    rows = store.search.tickets(date_to="2026-12-07")
+    assert [row["id"] for row in rows] == [key]
+
+
+def test_upgrade_from_0006_limpia_la_revision_de_un_resuelto(tmp_path):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import URL, create_engine
+
+    root = tmp_path / "fase7"
+    (root / DB).parent.mkdir(parents=True)
+    engine = create_engine(URL.create("sqlite", database=str(root / DB)))
+    cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    with engine.begin() as c:
+        cfg.attributes["connection"] = c
+        command.upgrade(cfg, "0006")
+        c.exec_driver_sql(
+            """INSERT INTO tickets(id,codigo,nombre,solicitud,estado,prioridad,
+                principal,tipo,subtipo,resolucion,creado_en,actualizado_en,
+                historico,revision_pendiente)
+            VALUES (9,'#900','Demo','Texto','Resuelto','Media',1,1,1,'Listo',
+                '2026-01-01','2026-01-01',1,1)"""
+        )
+    engine.dispose()
+    store = Store(root)
+    try:
+        with store.engine.connect() as c:
+            assert (
+                c.exec_driver_sql("select version_num from alembic_version").scalar()
+                == "0007"
+            )
+            assert (
+                c.exec_driver_sql(
+                    "select revision_pendiente from tickets where id=9"
+                ).scalar()
+                == 0
+            )
+    finally:
+        store.close()

@@ -100,10 +100,10 @@ class Search:
             )
             params["tag"] = tag.strip().casefold()
         if date_from:
-            where.append("t.fecha_registro >= :date_from")
+            where.append("substr(t.fecha_registro, 1, 10) >= :date_from")
             params["date_from"] = date_from
         if date_to:
-            where.append("t.fecha_registro <= :date_to")
+            where.append("substr(t.fecha_registro, 1, 10) <= :date_to")
             params["date_to"] = date_to
         if pending_review is not None:
             where.append("t.revision_pendiente = :pending_review")

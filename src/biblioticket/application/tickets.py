@@ -10,7 +10,13 @@ from uuid import uuid4
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import MetaData, select
 
-from biblioticket.domain.ticket import FIELDS, LEVELS, PERSON, manual_fields
+from biblioticket.domain.ticket import (
+    FIELDS,
+    LEVELS,
+    PERSON,
+    manual_fields,
+    needs_review,
+)
 from biblioticket.infrastructure.filesystem import checked
 from biblioticket.infrastructure.ticket_files import atomic_write, digest, markdown
 from biblioticket.infrastructure.word_documents import DOCX_MIME, document_text
@@ -116,13 +122,7 @@ class Tickets:
             historic = bool(old and old["historico"])
             v = manual_fields(data, historic=historic)
             if historic:
-                v["revision_pendiente"] = int(
-                    not all(
-                        v.get(f)
-                        for f in ("fecha_registro", "nombre", "solicitud", "subtipo")
-                    )
-                    or v["estado"] == "Por confirmar"
-                )
+                v["revision_pendiente"] = int(needs_review(v))
             if key:
                 self.ready(c, key)
                 if version is not None and version != old["version"]:

@@ -4,6 +4,7 @@ import re
 import tempfile
 from pathlib import Path
 
+from biblioticket.domain.dates import readable
 from biblioticket.domain.ticket import PERSON
 
 from .filesystem import checked
@@ -46,7 +47,8 @@ def markdown(t, categories, evidence):
         ("FECHA DE REGISTRO", "fecha_registro"),
         ("FECHA DE RESOLUCION", "fecha_resolucion"),
     ):
-        lines.append(f"{label}: {t[field] or ''}")
+        value = readable(t[field]) if field.startswith("fecha_") else t[field] or ""
+        lines.append(f"{label}: {value}")
     for field in (
         "solicitud",
         "diagnostico",

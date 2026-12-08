@@ -441,14 +441,25 @@ class Window(QMainWindow):
             self.status_ai.setText("IA: —")
 
     def show_tickets(self, filters):
-        self.tickets.apply_filters(filters)
+        self.tickets.apply_filters(filters, refresh=self.sidebar.currentRow() == 1)
         self.sidebar.setCurrentRow(1)
+
+    def show_ticket_report(self, filters):
+        index = PAGES.index("Reportes")
+        self.reports.use_ticket_filters(filters)
+        if self.sidebar.currentRow() == index:
+            self.reports.preview()
+        else:
+            self.sidebar.setCurrentRow(index)
 
     def search_tickets(self):
         text = self.global_search.text().strip()
-        self.tickets.apply_filters({"text_value": text})
-        self.sidebar.setCurrentRow(1)
+        if self.sidebar.currentRow() == 1:
+            self.tickets.search_text(text)
+        else:
+            self.show_tickets({"text_value": text})
         self.global_search.clear()
+        self.tickets.search.setFocus()
 
     def new_ticket(self):
         self.sidebar.setCurrentRow(1)

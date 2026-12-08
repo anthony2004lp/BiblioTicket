@@ -2,7 +2,9 @@
 
 from threading import Event
 
+from openpyxl import load_workbook
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QFileDialog, QInputDialog
 
 from biblioticket.application.store import Store
 from biblioticket.ui.main_window import PAGES, Window
@@ -64,7 +66,7 @@ def test_latest_read_discards_obsolete_results(qtbot, qapp):
         reader.deleteLater()
 
 
-def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
+def test_window_pages_dashboard_and_filters(qtbot, tmp_path, monkeypatch):
     store = Store(tmp_path / "almacen")
     key = make(store, "#100")
     resolved = make(
@@ -118,10 +120,12 @@ def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
         page.page = 0
         page.refresh()
         assert page.table.rowCount() == 2
+        assert page.count.text() == "Mostrando 1–2"
         assert page.next.isEnabled()
         page.next_page()
         assert page.page == 1
         assert page.table.rowCount() == 1
+        assert page.count.text() == "Mostrando 3–3"
         assert page.previous.isEnabled()
         page.previous_page()
         assert page.page == 0
@@ -136,8 +140,32 @@ def test_window_pages_dashboard_and_filters(qtbot, tmp_path):
         page.clear_filters()
         assert page.page == 0 and page.order == "actualizado"
 
+        page.apply_filters({"priorities": ["Urgente"]})
+        query = store.search.tickets
+        table_queries = []
+
+        def count_table_queries(*args, **kwargs):
+            if kwargs.get("limit") == page.page_size + 1:
+                table_queries.append(kwargs)
+            return query(*args, **kwargs)
+
+        monkeypatch.setattr(store.search, "tickets", count_table_queries)
+        window.global_search.setText("ERP")
         window.search_tickets()
         assert window.stack.currentIndex() == PAGES.index("Tickets")
+        assert not page.filters()["priorities"]
+        assert len(table_queries) == 1
+
+        page.apply_filters({"priorities": ["Urgente"]})
+        window.global_search.setText("ERP")
+        window.search_tickets()
+        assert page.filters()["priorities"] == ["Urgente"]
+        assert page.table.rowCount() == 1
+        chip = page.active_filters.itemAt(1).widget()
+        assert chip.accessibleName() == "Quitar filtro Urgente"
+        chip.click()
+        qtbot.waitUntil(lambda: page.table.rowCount() == 2)
+        assert page.filters()["text_value"] == "ERP"
 
         store.knowledge.validate(resolved)
         window.library.refresh()
@@ -197,6 +225,84 @@ def test_historical_filters_and_dashboard_population(qtbot, tmp_path):
     finally:
         if window:
             window.close()
+        store.close()
+
+
+def test_saved_views_and_excel_export(qtbot, tmp_path, monkeypatch):
+    store = Store(tmp_path / "datos")
+    path = str(tmp_path / "prefs.ini")
+    windows = []
+
+    def new_window():
+        window = Window(store, QSettings(path, QSettings.IniFormat))
+        windows.append(window)
+        qtbot.addWidget(window)
+        window.sidebar.setCurrentRow(PAGES.index("Tickets"))
+        return window
+
+    def run_view(page, name):
+        page.populate_views_menu()
+        next(action for action in page.views_menu.actions() if action.text() == name).trigger()
+
+    try:
+        first = make(store, "#180", prioridad="Urgente")
+        make(store, "#181", prioridad="Urgente")
+        make(store, "#182", prioridad="Media")
+        window = new_window()
+        page = window.tickets
+        run_view(page, "Urgentes abiertos")
+        assert page.table.rowCount() == 2
+        page.apply_filters({
+            "text_value": "ERP", "priorities": ["Urgente"], "states": ["Pendiente"],
+            "principal": 1, "has_evidence": False,
+            "date_from": "2026-01-01", "date_to": "2026-01-31",
+            "order": "codigo", "descending": False,
+        })
+        expected = page.view_criteria()
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("ERP urgente", True))
+        run_view(page, "Guardar vista actual…")
+        qtbot.waitUntil(lambda: window.close())
+
+        reopened = new_window()
+        page = reopened.tickets
+        page.page_size = 1
+        run_view(page, "ERP urgente")
+        assert page.view_criteria() == expected
+        assert page.table.item(0, 0).text() == "#180"
+        assert page.next.isEnabled()
+
+        page.open_report()
+        reports = reopened.reports
+        assert reopened.sidebar.currentRow() == PAGES.index("Reportes")
+        assert reports.filters() == expected
+        qtbot.waitUntil(lambda: "Filas para exportar: 2" in reports.summary.toPlainText())
+        assert "Texto buscado: ERP" in reports.summary.toPlainText()
+        destination = tmp_path / "vista.xlsx"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(destination), ""))
+        reports.save()
+        workbook = load_workbook(destination, read_only=True)
+        try:
+            rows = list(workbook["Tickets"].values)
+            assert [row[0] for row in rows[1:]] == ["#180", "#181"]
+            criteria = dict(workbook["Criterios"].values)
+            assert criteria["Orden"] == "Código · ascendente"
+            assert criteria["Prioridades"] == "Urgente"
+            assert criteria["Con evidencia"] == "No"
+            assert criteria["Filas exportadas"] == 2
+        finally:
+            workbook.close()
+        reports.reset_ticket_filters()
+        qtbot.waitUntil(lambda: "Filas para exportar: 3" in reports.summary.toPlainText())
+
+        store.tickets.trash(first, True)
+        reopened.show_tickets({"trash_only": True})
+        page.open_report()
+        qtbot.waitUntil(lambda: "Filas para exportar: 1" in reports.summary.toPlainText())
+        assert "Total activo: 0" in reports.summary.toPlainText()
+        assert "Ámbito: Solo papelera" in reports.summary.toPlainText()
+    finally:
+        for window in windows:
+            qtbot.waitUntil(window.close)
         store.close()
 
 
@@ -263,35 +369,39 @@ def test_ticket_actions_from_table(qtbot, tmp_path, monkeypatch):
         qtbot.mouseClick(page.table.viewport(), Qt.LeftButton, pos=cell)
         qtbot.mouseDClick(page.table.viewport(), Qt.LeftButton, pos=cell)
         assert TicketDetail in dialogs
+        dialogs.clear()
+        page.table.setFocus()
+        qtbot.keyClick(page.table, Qt.Key_Return)
+        assert TicketDetail in dialogs
         buttons = {b.text(): b for b in page.selection_actions}
         assert all(b.isEnabled() for b in buttons.values())
-        for label, kind in (("Detalle", TicketDetail), ("Editar", Editor), ("Evidencias", EvidenceDialog)):
+        for label, kind in (("Abrir", TicketDetail), ("Editar", Editor), ("Evidencias", EvidenceDialog)):
             dialogs.clear()
             buttons[label].click()
             assert kind in dialogs
-        buttons["Favorito"].click()
+        buttons["Favorito"].trigger()
         assert key in store.knowledge.favorites()
-        buttons["Sincronizar"].click()
+        buttons["Sincronizar"].trigger()
         assert (store.tickets.folder("#105") / "ticket.md").is_file()
         monkeypatch.setattr(tickets_page, "ask", lambda *args: True)
-        buttons["Biblioteca"].click()
+        buttons["Biblioteca"].trigger()
         assert store.tickets.rows("tickets", id=key)[0]["conocimiento_validado"]
         answers = iter([("2027-01-01", True), ("Seguimiento", True)])
         monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: next(answers))
-        buttons["Recordatorio"].click()
+        buttons["Recordatorio"].trigger()
         assert store.tickets.rows("recordatorios", ticket_id=key)
         zip_path = tmp_path / "salida.zip"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(zip_path), ""))
-        buttons["Exportar ZIP"].click()
+        buttons["Exportar ZIP"].trigger()
         with ZipFile(zip_path) as archive:
             assert any(name.endswith(".xlsx") for name in archive.namelist())
-        buttons["Papelera / restaurar"].click()
+        buttons["Papelera / restaurar"].trigger()
         assert store.tickets.rows("tickets", id=key)[0]["eliminado_en"]
         assert not store.search.tickets(restored_only=True, trash_only=True)
         page.trash.click()
         qtbot.waitUntil(lambda: page.table.item(0, 0).text() == "#105")
         page.table.selectRow(0)
-        buttons["Papelera / restaurar"].click()
+        buttons["Papelera / restaurar"].trigger()
         assert not store.tickets.rows("tickets", id=key)[0]["eliminado_en"]
         assert [row["id"] for row in store.search.tickets(restored_only=True)] == [key]
     finally:

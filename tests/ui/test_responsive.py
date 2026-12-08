@@ -14,6 +14,15 @@ def test_compact_navigation_and_forms(qtbot, tmp_path):
     try:
         window.resize(820, 520)
         window.show()
+        window.resize(700, 600)
+        QApplication.processEvents()
+        assert window.dashboard.compact
+        assert window.dashboard.activity_grid.getItemPosition(1)[:2] == (1, 0)
+        window.resize(1280, 740)
+        QApplication.processEvents()
+        assert not window.dashboard.compact
+        assert window.dashboard.activity_grid.getItemPosition(1)[:2] == (0, 1)
+        window.resize(820, 520)
         for index in range(len(PAGES)):
             window.route_selector.setCurrentIndex(index)
             assert window.sidebar.currentRow() == window.stack.currentIndex() == index
@@ -26,8 +35,15 @@ def test_compact_navigation_and_forms(qtbot, tmp_path):
         window.route_selector.setCurrentIndex(PAGES.index("Tickets"))
         QApplication.processEvents()
         page = window.tickets
-        assert page.principal.geometry().top() > page.state.geometry().top()
+        assert not page.principal.isVisible()
         assert page.priority.geometry().top() == page.state.geometry().top()
+        assert [i for i in range(page.table.columnCount()) if not page.table.isColumnHidden(i)] == [0, 2, 4]
+        page.more_filters.click()
+        assert page.principal.isVisible()
+        window.resize(1280, 740)
+        QApplication.processEvents()
+        assert not any(page.table.isColumnHidden(i) for i in range(page.table.columnCount()))
+        window.resize(700, 700)
 
         editor = Editor(store.tickets, None, window)
         qtbot.addWidget(editor)
@@ -64,5 +80,5 @@ def test_compact_navigation_and_forms(qtbot, tmp_path):
         assert combo.view().viewport().width() >= combo.fontMetrics().horizontalAdvance(label)
         combo.hidePopup()
     finally:
-        window.close()
+        qtbot.waitUntil(lambda: window.close())
         store.close()

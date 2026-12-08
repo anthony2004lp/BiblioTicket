@@ -195,6 +195,10 @@ def stylesheet(name="Claro"):
     QFrame#KpiCard[tone="cyan"] {{
         border-top: 3px solid {t['cyan']};
     }}
+    QFrame#KpiCard[interactive="true"]:focus {{
+        border-color: {t['accent']};
+        background: {t['surface_subtle']};
+    }}
     QFrame#KpiCard[tone="accent"] QLabel#Kpi {{
         color: {t['accent']};
     }}
